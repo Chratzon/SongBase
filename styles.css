@@ -1506,15 +1506,26 @@ input[type="range"]:focus-visible::-moz-range-thumb {
      or when handed to a sound engineer. */
   .print-title { font-size: 26px; }
   .print-meta { color: #444; }
-  .print-song-num { color: #000; font-size: 34px; }
+  /* Song numbers stay amber on paper like in the app. */
+  .print-song-num { color: #e6a84a; font-size: 34px; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .print-song-title { font-size: 22px; }
   .print-song-sub { color: #444; }
-  .print-block-divider::before, .print-block-divider::after { background: #000; }
-  .print-block-divider span { color: #000; }
-  .print-transition { color: #000; }
+  .print-block-divider::before, .print-block-divider::after { background: #e6a84a; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .print-block-divider span { color: #b07926; }
+  .print-transition { color: #b07926; }
   .print-note-row { color: #333; }
   .print-song-row { break-inside: avoid; }
-  .print-block-divider { break-after: avoid; }
+  .print-block-divider { break-after: avoid; break-inside: avoid; }
+  /* Long setlists: two columns, slightly tighter, to stay on one A4 page. */
+  .print-song-list.print-two-col { column-count: 2; column-gap: 28px; column-rule: 1px solid #ddd; }
+  .print-two-col .print-song-row { padding: 5px 0; gap: 10px; }
+  .print-two-col .print-song-num { font-size: 24px; min-width: 32px; }
+  .print-two-col .print-song-title { font-size: 16px; }
+  .print-two-col .print-song-sub { font-size: 11px; }
+  .print-two-col .print-block-divider { margin: 12px 0 6px; }
+  .print-two-col .print-block-divider:first-child { margin-top: 0; }
+  .print-two-col .print-transition { padding-left: 42px; font-size: 11px; }
+  .print-two-col .print-note-row { padding: 4px 0 4px 4px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

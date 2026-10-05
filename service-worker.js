@@ -2,7 +2,7 @@
 // Cache-first strategy for the app shell so the app opens and works fully offline.
 // All actual data (songs, setlists, PDFs) lives in IndexedDB, not here.
 
-const CACHE_NAME = "songbase-shell-v25";
+const CACHE_NAME = "songbase-shell-v26";
 const SHELL_FILES = [
   "./index.html",
   "./styles.css",

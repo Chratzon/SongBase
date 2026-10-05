@@ -2823,6 +2823,10 @@ window.__views = window.__views || {};
     actionsRow.appendChild(printBtn);
     actionsRow.appendChild(archiveBtn);
     wrap.appendChild(actionsRow);
+    const pdfHint = document.createElement("p");
+    pdfHint.className = "settings-hint";
+    pdfHint.style.marginTop = "8px";
+    wrap.appendChild(pdfHint);
 
     let currentSl = null;
 
@@ -2876,107 +2880,384 @@ window.__views = window.__views || {};
         <div id="setlistPrintArea">
           <div class="print-title">${esc(sl.name)}</div>
           <div class="print-meta">${[sl.venue, sl.eventDate ? new Date(sl.eventDate).toLocaleDateString("de-DE") : ""].filter(Boolean).map(esc).join(" · ")}</div>
-          <div class="print-song-list">${rowsHtml}</div>
+          <div class="print-song-list${songNumber > 14 ? " print-two-col" : ""}">${rowsHtml}</div>
         </div>
       `;
+
+      // Tell the user up front how the PDF will be laid out.
+      try {
+        const plan = planPdf(sl);
+        if (plan) {
+          const { L } = plan;
+          const pages = L.pages.length;
+          pdfHint.textContent = `PDF-Layout: DIN A4, ${pages === 1 ? "1 Seite" : pages + " Seiten"}, ${L.cols === 1 ? "einspaltig" : "zweispaltig"}, Schriftgröße ${Math.round(L.s * 100)} %`;
+        } else {
+          pdfHint.textContent = "";
+        }
+      } catch (e) {
+        pdfHint.textContent = "";
+      }
     }
 
     // Builds a genuine, standalone PDF (not just "print to PDF") using
     // jsPDF's text/line drawing directly, mirroring the on-screen layout
-    // (large numbers, block dividers, attacca arrows) so it can be archived
-    // in the Ablage and reopened later without regenerating anything.
-    function buildPrintPdfBlob(sl) {
+    // (amber song numbers, block dividers, attacca arrows) so it can be
+    // archived in the Ablage and reopened later without regenerating.
+    //
+    // Layout goal: the whole setlist readable on ONE A4 page. The engine
+    // tries, in order:
+    //   1. one column, font scale from large (1.35) down to 1.0
+    //   2. two columns, font scale from 1.1 down to 0.7
+    //   3. fallback: two columns at 0.85, flowing onto further pages
+    // and takes the first variant that fits on a single page.
+    const PDF_AMBER = [230, 168, 74];      // = --accent (#e6a84a)
+    const PDF_AMBER_DARK = [176, 121, 38]; // small amber text, readable on white
+    const PT = 0.3528;                     // 1pt in mm
+    const A4_W = 210, A4_H = 297;
+    const PDF_MARGIN_X = 14, PDF_TOP = 15, PDF_BOTTOM = A4_H - 16, PDF_COL_GAP = 9;
+
+    // jsPDF's built-in Helvetica only covers WinAnsi (Latin-1 + a few
+    // typographic chars). Anything else (emoji, arrows, CJK) would render
+    // as garbage, so strip it before drawing.
+    const WINANSI_EXTRA = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ";
+    function pdfSafe(str) {
+      return Array.from(String(str || "")).filter((ch) => {
+        const c = ch.codePointAt(0);
+        return (c >= 0x20 && c <= 0x7e) || (c >= 0xa0 && c <= 0xff) || WINANSI_EXTRA.includes(ch);
+      }).join("").replace(/\s+/g, " ").trim();
+    }
+
+    // "3:45" / "03:45" / "1:02:30" / "4" (minutes) → seconds, else null
+    function parseDurationSec(str) {
+      const t = String(str || "").trim();
+      if (!t) return null;
+      if (/^\d+$/.test(t)) return parseInt(t, 10) * 60;
+      const m = t.match(/^(\d+):(\d{1,2})(?::(\d{1,2}))?$/);
+      if (!m) return null;
+      return m[3] !== undefined
+        ? (+m[1]) * 3600 + (+m[2]) * 60 + (+m[3])
+        : (+m[1]) * 60 + (+m[2]);
+    }
+
+    function buildPdfItems(sl) {
+      const items = [];
+      let num = 0;
+      let totalSec = 0, allDurations = true;
+      sl.entries.forEach((entry) => {
+        // Block divider sits BEFORE this entry — the entry itself is still
+        // rendered right after it (previously the song got skipped here).
+        if (entry.blockLabel) items.push({ kind: "block", label: pdfSafe(entry.blockLabel).toUpperCase() });
+        if (entry.type === "note") {
+          const isBreak = entry.noteType === "break";
+          items.push({
+            kind: "note",
+            prefix: isBreak ? "Pause" : "Ansage",
+            text: pdfSafe(entry.text),
+            attacca: !!entry.transitionToNext,
+          });
+          return;
+        }
+        num++;
+        const song = findSong(entry.songId);
+        if (song) {
+          const sec = parseDurationSec(song.duration);
+          if (sec == null) allDurations = false; else totalSec += sec;
+        } else {
+          allDurations = false;
+        }
+        // Technical values first (most useful on stage), names after — if
+        // the line gets truncated in narrow columns, BPM/key survive.
+        const sub = song ? [
+          song.key || "",
+          song.bpm ? `${song.bpm} BPM` : "",
+          song.duration || "",
+          song.performer || "",
+          song.composer || "",
+        ].map(pdfSafe).filter(Boolean).join("  ·  ") : "";
+        items.push({
+          kind: "song",
+          num,
+          title: song ? (pdfSafe(song.title) || "(ohne Titel)") : "(Song gelöscht)",
+          sub,
+          attacca: !!entry.transitionToNext,
+        });
+      });
+      return { items, songCount: num, totalSec: allDurations && num > 0 ? totalSec : null };
+    }
+
+    // Truncate a single line to maxW (mm) with an ellipsis, using the
+    // doc's CURRENT font settings for measurement.
+    function fitLine(doc, text, maxW) {
+      if (doc.getTextWidth(text) <= maxW) return text;
+      let t = text;
+      while (t.length > 1 && doc.getTextWidth(t + "…") > maxW) t = t.slice(0, -1);
+      return t.trimEnd() + "…";
+    }
+
+    // Font sizes / spacings for a given scale factor s.
+    function pdfMetrics(s) {
+      return {
+        numPt: 17 * s,
+        titlePt: 13.5 * s,
+        subPt: 8 * s,
+        notePt: 10 * s,
+        blockPt: 8.5 * s,
+        attPt: 7.5 * s,
+        numW: 10 * s,
+        gap: 3.2 * s,
+        padY: 1.7 * s,
+      };
+    }
+
+    // Height of one item (mm) + the pre-wrapped text lines it will draw.
+    function measurePdfItem(doc, item, m, colW) {
+      const textW = colW - m.numW - m.gap;
+      if (item.kind === "block") {
+        return { h: 3 * m.blockPt / 8.5 + m.blockPt * PT * 1.2 + 2.2 };
+      }
+      const attH = item.attacca ? m.attPt * PT * 1.55 : 0;
+      if (item.kind === "note") {
+        doc.setFont("helvetica", "italic");
+        doc.setFontSize(m.notePt);
+        return { h: m.padY * 2 * 0.8 + m.notePt * PT * 1.2 + attH };
+      }
+      // song
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(m.titlePt);
+      let lines = doc.splitTextToSize(item.title, textW);
+      if (lines.length > 2) lines = [lines[0], fitLine(doc, lines.slice(1).join(" "), textW)];
+      const titleLH = m.titlePt * PT * 1.18;
+      const subH = item.sub ? m.subPt * PT * 1.45 : 0;
+      return { h: m.padY * 2 + titleLH * lines.length + subH + attH, lines };
+    }
+
+    function pdfHeaderHeight(doc, sl, first) {
+      if (!first) return 9;
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(22);
+      const tl = doc.splitTextToSize(pdfSafe(sl.name) || "Setlist", A4_W - 2 * PDF_MARGIN_X).slice(0, 2);
+      const hasMeta = !!(sl.venue || sl.eventDate);
+      return tl.length * 22 * PT * 1.15 + (hasMeta ? 6 : 0) + 6;
+    }
+
+    // Lays out all items for scale s and column count; returns placements
+    // per page (no drawing yet) so we can try variants cheaply.
+    function layoutPdf(doc, sl, items, s, cols) {
+      const m = pdfMetrics(s);
+      const colW = (A4_W - 2 * PDF_MARGIN_X - (cols - 1) * PDF_COL_GAP) / cols;
+      const measured = items.map((it) => measurePdfItem(doc, it, m, colW));
+      const pages = [];
+      let page, col, y, colTop;
+      const newPage = () => {
+        colTop = PDF_TOP + pdfHeaderHeight(doc, sl, pages.length === 0);
+        page = { placed: [], colTop };
+        pages.push(page);
+        col = 0; y = colTop;
+      };
+      newPage();
+      items.forEach((it, i) => {
+        let need = measured[i].h;
+        // keep a block divider together with the entry that follows it
+        if (it.kind === "block" && measured[i + 1]) need += measured[i + 1].h;
+        if (y + need > PDF_BOTTOM && y > colTop + 0.01) {
+          if (col < cols - 1) { col++; y = colTop; } else newPage();
+        }
+        const prev = page.placed[page.placed.length - 1];
+        const sameCol = prev && prev.col === col;
+        page.placed.push({
+          item: it, meas: measured[i], col, y,
+          x: PDF_MARGIN_X + col * (colW + PDF_COL_GAP),
+          // hairline between consecutive entries, not after a divider
+          sep: sameCol && prev.item.kind !== "block" && it.kind !== "block",
+        });
+        y += measured[i].h;
+      });
+      return { pages, s, cols, colW, m };
+    }
+
+    function choosePdfLayout(doc, sl, items) {
+      for (let s = 1.35; s >= 0.999; s -= 0.05) {
+        const L = layoutPdf(doc, sl, items, s, 1);
+        if (L.pages.length === 1) return L;
+      }
+      for (let s = 1.1; s >= 0.699; s -= 0.05) {
+        const L = layoutPdf(doc, sl, items, s, 2);
+        if (L.pages.length === 1) return L;
+      }
+      return layoutPdf(doc, sl, items, 0.85, 2);
+    }
+
+    function drawAttaccaArrow(doc, x, y, size) {
+      // small downward arrow drawn as lines (no "↓" glyph in Helvetica)
+      doc.setDrawColor(...PDF_AMBER_DARK);
+      doc.setLineWidth(0.35);
+      doc.line(x, y - size, x, y);
+      doc.line(x - size * 0.35, y - size * 0.4, x, y);
+      doc.line(x + size * 0.35, y - size * 0.4, x, y);
+    }
+
+    function drawPdfItem(doc, p, L) {
+      const { item, meas, x, y } = p;
+      const { m, colW } = L;
+      const textX = x + m.numW + m.gap;
+
+      if (p.sep) {
+        doc.setDrawColor(225);
+        doc.setLineWidth(0.2);
+        doc.line(textX, y, x + colW, y);
+      }
+
+      if (item.kind === "block") {
+        const by = y + 3 * m.blockPt / 8.5 + m.blockPt * PT * 0.85;
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(m.blockPt);
+        doc.setCharSpace(0.4 * m.blockPt / 8.5);
+        const label = fitLine(doc, item.label, colW - 16);
+        const w = doc.getTextWidth(label) + label.length * 0.4 * m.blockPt / 8.5;
+        const cx = x + colW / 2;
+        doc.setTextColor(...PDF_AMBER_DARK);
+        doc.text(label, cx - w / 2, by);
+        doc.setCharSpace(0);
+        doc.setDrawColor(...PDF_AMBER);
+        doc.setLineWidth(0.5);
+        const ly = by - m.blockPt * PT * 0.32;
+        doc.line(x, ly, cx - w / 2 - 2.5, ly);
+        doc.line(cx + w / 2 + 2.5, ly, x + colW, ly);
+        return;
+      }
+
+      let cy;
+      if (item.kind === "note") {
+        doc.setFont("helvetica", "italic");
+        doc.setFontSize(m.notePt);
+        cy = y + m.padY * 0.8 + m.notePt * PT * 0.9;
+        doc.setTextColor(95);
+        const prefix = item.prefix + (item.text ? ": " : "");
+        doc.setFont("helvetica", "bolditalic");
+        doc.text(prefix, textX, cy);
+        const pw = doc.getTextWidth(prefix);
+        if (item.text) {
+          doc.setFont("helvetica", "italic");
+          doc.text(fitLine(doc, item.text, colW - m.numW - m.gap - pw), textX + pw, cy);
+        }
+        cy += m.padY * 0.8 + m.notePt * PT * 0.3;
+      } else {
+        const titleLH = m.titlePt * PT * 1.18;
+        const base = y + m.padY + m.titlePt * PT * 0.88;
+        // amber number, right-aligned in the number column
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(m.numPt);
+        doc.setTextColor(...PDF_AMBER);
+        doc.text(String(item.num), x + m.numW, base + m.numPt * PT * 0.08, { align: "right" });
+        // title
+        doc.setFontSize(m.titlePt);
+        doc.setTextColor(15);
+        meas.lines.forEach((ln, i) => doc.text(ln, textX, base + i * titleLH));
+        cy = base + (meas.lines.length - 1) * titleLH;
+        if (item.sub) {
+          doc.setFont("helvetica", "normal");
+          doc.setFontSize(m.subPt);
+          doc.setTextColor(105);
+          cy += m.subPt * PT * 1.45;
+          doc.text(fitLine(doc, item.sub, colW - m.numW - m.gap), textX, cy);
+        }
+        cy += m.padY;
+      }
+
+      if (item.attacca) {
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(m.attPt);
+        doc.setTextColor(...PDF_AMBER_DARK);
+        const ay = cy + m.attPt * PT * 1.05;
+        const sz = m.attPt * PT * 0.85;
+        drawAttaccaArrow(doc, textX + sz * 0.4, ay, sz);
+        doc.text("attacca", textX + sz * 0.4 + 2, ay);
+      }
+      doc.setTextColor(0);
+    }
+
+    function drawPdfHeader(doc, sl, pageIdx) {
+      const w = A4_W - 2 * PDF_MARGIN_X;
+      let y = PDF_TOP;
+      if (pageIdx > 0) {
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(10);
+        doc.setTextColor(90);
+        doc.text(fitLine(doc, (pdfSafe(sl.name) || "Setlist") + "  (Fortsetzung)", w), PDF_MARGIN_X, y + 3);
+        doc.setDrawColor(...PDF_AMBER);
+        doc.setLineWidth(0.5);
+        doc.line(PDF_MARGIN_X, y + 5.5, A4_W - PDF_MARGIN_X, y + 5.5);
+        doc.setTextColor(0);
+        return;
+      }
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(22);
+      doc.setTextColor(10);
+      const tl = doc.splitTextToSize(pdfSafe(sl.name) || "Setlist", w).slice(0, 2);
+      tl.forEach((ln, i) => doc.text(ln, PDF_MARGIN_X, y + 22 * PT * 0.85 + i * 22 * PT * 1.15));
+      y += tl.length * 22 * PT * 1.15;
+      const meta = [pdfSafe(sl.venue), sl.eventDate ? new Date(sl.eventDate).toLocaleDateString("de-DE") : ""].filter(Boolean).join("   ·   ");
+      if (meta) {
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(10);
+        doc.setTextColor(95);
+        doc.text(fitLine(doc, meta, w), PDF_MARGIN_X, y + 3.5);
+        y += 6;
+      }
+      doc.setDrawColor(...PDF_AMBER);
+      doc.setLineWidth(0.8);
+      doc.line(PDF_MARGIN_X, y + 1.5, A4_W - PDF_MARGIN_X, y + 1.5);
+      doc.setTextColor(0);
+    }
+
+    function drawPdfFooter(doc, info, pageIdx, pageCount) {
+      const y = A4_H - 9;
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(7.5);
+      doc.setTextColor(140);
+      const bits = [`${info.songCount} Song${info.songCount === 1 ? "" : "s"}`];
+      if (info.totalSec != null) {
+        const h = Math.floor(info.totalSec / 3600);
+        const mi = Math.floor((info.totalSec % 3600) / 60);
+        const se = info.totalSec % 60;
+        bits.push("Spielzeit " + (h ? `${h}:${String(mi).padStart(2, "0")}:${String(se).padStart(2, "0")} h` : `${mi}:${String(se).padStart(2, "0")} min`));
+      }
+      doc.text("SongBase  ·  " + bits.join("  ·  "), PDF_MARGIN_X, y);
+      if (pageCount > 1) doc.text(`Seite ${pageIdx + 1} / ${pageCount}`, A4_W - PDF_MARGIN_X, y, { align: "right" });
+      doc.setTextColor(0);
+    }
+
+    // Used by both the PDF export and the little layout hint in the view.
+    function planPdf(sl) {
       if (!window.jspdf) return null;
       const { jsPDF } = window.jspdf;
       const doc = new jsPDF({ unit: "mm", format: "a4" });
-      const marginX = 18;
-      const pageWidth = 210;
-      const pageBottom = 280;
-      let y = 22;
+      const info = buildPdfItems(sl);
+      const L = choosePdfLayout(doc, sl, info.items);
+      return { doc, info, L };
+    }
 
-      function ensureSpace(need) {
-        if (y + need > pageBottom) { doc.addPage(); y = 22; }
-      }
-
-      doc.setFont("helvetica", "bold");
-      doc.setFontSize(20);
-      doc.text(sl.name || "Setlist", marginX, y);
-      y += 8;
-      const metaStr = [sl.venue, sl.eventDate ? new Date(sl.eventDate).toLocaleDateString("de-DE") : ""].filter(Boolean).join("   ·   ");
-      if (metaStr) {
-        doc.setFont("helvetica", "normal");
-        doc.setFontSize(10);
-        doc.setTextColor(90);
-        doc.text(metaStr, marginX, y);
-        y += 8;
-      }
-      doc.setTextColor(0);
-
-      let songNumber = 0;
-      sl.entries.forEach((entry) => {
-        const isNote = entry.type === "note";
-        const song = isNote ? null : findSong(entry.songId);
-
-        if (entry.blockLabel) {
-          ensureSpace(12);
-          y += 3;
-          doc.setDrawColor(160);
-          doc.setLineWidth(0.4);
-          doc.line(marginX, y, pageWidth - marginX, y);
-          y += 5;
-          doc.setFont("helvetica", "bold");
-          doc.setFontSize(10);
-          doc.setTextColor(120);
-          doc.text(entry.blockLabel.toUpperCase(), pageWidth / 2, y, { align: "center" });
-          doc.setTextColor(0);
-          y += 6;
-          return;
-        }
-
-        if (isNote) {
-          ensureSpace(8);
-          doc.setFont("helvetica", "italic");
-          doc.setFontSize(11);
-          doc.setTextColor(90);
-          const icon = entry.noteType === "break" ? "Pause:" : "Ansage:";
-          doc.text(`${icon} ${entry.text || ""}`, marginX + 12, y);
-          doc.setTextColor(0);
-          y += 8;
-          return;
-        }
-
-        songNumber++;
-        ensureSpace(14);
-        doc.setFont("helvetica", "bold");
-        doc.setFontSize(16);
-        doc.text(String(songNumber), marginX, y + 1);
-        doc.setFontSize(13);
-        doc.text(song ? song.title : "(Song gelöscht)", marginX + 12, y + 1);
-        y += 6;
-        if (song) {
-          const subBits = [song.composer, song.performer, song.bpm ? "BPM " + song.bpm : "", song.key, song.duration].filter(Boolean).join("  ·  ");
-          if (subBits) {
-            doc.setFont("helvetica", "normal");
-            doc.setFontSize(9.5);
-            doc.setTextColor(110);
-            doc.text(subBits, marginX + 12, y);
-            doc.setTextColor(0);
-            y += 6;
+    function buildPrintPdfBlob(sl) {
+      const plan = planPdf(sl);
+      if (!plan) return null;
+      const { doc, info, L } = plan;
+      doc.setProperties({ title: `Setlist – ${pdfSafe(sl.name)}`, creator: "SongBase" });
+      L.pages.forEach((page, pi) => {
+        if (pi > 0) doc.addPage();
+        drawPdfHeader(doc, sl, pi);
+        if (L.cols === 2) {
+          // thin divider between the two columns
+          const lastY = Math.max(...page.placed.map((p) => p.y + p.meas.h), page.colTop);
+          const mx = PDF_MARGIN_X + L.colW + PDF_COL_GAP / 2;
+          if (page.placed.some((p) => p.col === 1)) {
+            doc.setDrawColor(215);
+            doc.setLineWidth(0.25);
+            doc.line(mx, page.colTop + 1, mx, lastY - 1);
           }
         }
-        y += 2;
-
-        if (entry.transitionToNext) {
-          ensureSpace(7);
-          doc.setFont("helvetica", "bold");
-          doc.setFontSize(9);
-          doc.setTextColor(150, 110, 40);
-          doc.text("↓ attacca", marginX + 12, y);
-          doc.setTextColor(0);
-          y += 6;
-        }
+        page.placed.forEach((p) => drawPdfItem(doc, p, L));
+        drawPdfFooter(doc, info, pi, L.pages.length);
       });
-
       return doc.output("blob");
     }
 

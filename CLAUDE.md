@@ -194,6 +194,17 @@ auch offline funktionieren.
   menü, Bühnenmodus und alle `.modal-backdrop`/`.row-menu-backdrop`
   generisch ab.
 
+## Setlist-PDF (Druckansicht → "Als PDF in Ablage speichern")
+
+`buildPrintPdfBlob()` nutzt eine kleine Layout-Engine (`layoutPdf()` /
+`choosePdfLayout()`): Ziel ist immer **eine DIN-A4-Seite**. Reihenfolge der
+Versuche: einspaltig mit Schriftskala 1.35 → 1.0, dann zweispaltig 1.1 →
+0.7, sonst zweispaltig 0.85 über mehrere Seiten. Songnummern, Block-Trenner
+und "attacca" in Amber (#e6a84a). Text läuft durch `pdfSafe()`, weil die
+jsPDF-Standardschrift nur WinAnsi kann (Emoji/Pfeile → Zeichensalat; der
+attacca-Pfeil wird deshalb als Linie gezeichnet). Die Browser-Druckansicht
+(`@media print`) nutzt ab 15 Songs ebenfalls zwei Spalten.
+
 ## Nach jeder Code-Änderung
 
 **Service-Worker-Cache-Version hochzählen** (`CACHE_NAME` in
