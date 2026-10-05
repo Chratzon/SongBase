@@ -436,6 +436,44 @@ input:focus, textarea:focus, select:focus, button:focus-visible {
   text-align: right;
 }
 
+/* Tappable song number in the setlist editor → type a new position */
+.song-row .song-index-btn {
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  color: var(--accent);
+  font-weight: 700;
+  font-size: 14px;
+  min-width: 36px;
+  height: 30px;
+  padding: 0 6px;
+  text-align: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.song-row .song-index-btn:hover { border-color: var(--accent-dim); }
+.song-index-input {
+  width: 58px;
+  height: 30px;
+  padding: 0 6px;
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--accent);
+  text-align: center;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-s);
+  background: var(--bg-void);
+  flex-shrink: 0;
+}
+.song-row.just-moved {
+  animation: just-moved 1.4s ease;
+}
+@keyframes just-moved {
+  0%, 30% { background: rgba(230, 168, 74, 0.22); box-shadow: inset 3px 0 0 var(--accent); }
+  100% { background: transparent; box-shadow: inset 3px 0 0 transparent; }
+}
+
 .readiness-btn {
   display: flex;
   align-items: center;
@@ -1532,3 +1570,96 @@ input[type="range"]:focus-visible::-moz-range-thumb {
   .bpm-dot.pulse { animation: none; }
   * { transition: none !important; }
 }
+
+/* ---------------- Songtext-Editor ---------------- */
+.lyrics-entry-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.lyrics-entry-row .settings-hint { margin: 0; flex: 1; min-width: 180px; }
+
+.lyrics-backdrop { z-index: 60; }
+.lyrics-modal {
+  max-width: 860px;
+  height: 92vh;
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 16px;
+}
+.lyrics-modal h2 { margin: 0 0 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lyrics-warn { color: var(--accent); margin: 0 0 8px; }
+.lyrics-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 6px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-m);
+  margin-bottom: 10px;
+}
+.lt-btn {
+  min-width: 38px;
+  height: 38px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 15px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.lt-btn:hover { background: var(--bg-raised-2); }
+.lt-btn.active { background: var(--bg-void); border-color: var(--accent); color: var(--accent); }
+.lt-wide { font-size: 13px; }
+.lt-chord { font-family: var(--font-mono); }
+.lt-sep { width: 1px; height: 24px; background: var(--border); margin: 0 4px; }
+.lt-size { font-family: var(--font-mono); font-size: 12px; color: var(--text-dim); min-width: 42px; text-align: center; }
+
+/* The writing area looks like the PDF it becomes: white A4-ish paper. */
+.lyrics-paper {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  background: #fff;
+  border-radius: var(--radius-m);
+  padding: 22px 26px;
+}
+.lyrics-editor {
+  min-height: 100%;
+  outline: none;
+  color: #191919;
+  font-family: Helvetica, Arial, var(--font-body);
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+}
+.lyrics-editor:empty::before {
+  content: attr(data-placeholder);
+  color: #a0a0a0;
+}
+.lyrics-editor h2 {
+  font-size: 1.25em;
+  font-weight: 700;
+  margin: 0.6em 0 0.2em;
+  color: #0a0a0a;
+}
+.lyrics-editor h2:first-child { margin-top: 0; }
+.lyrics-editor pre {
+  font-family: "Courier New", Courier, var(--font-mono);
+  font-weight: 700;
+  font-size: 0.95em;
+  color: #b07926;
+  margin: 0;
+  white-space: pre-wrap;
+}
+.lyrics-editor div { min-height: 1.4em; }

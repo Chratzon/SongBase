@@ -1,8 +1,14 @@
 // Setlist Manager - Service Worker
-// Cache-first strategy for the app shell so the app opens and works fully offline.
+// App shell (same-origin files): NETWORK-FIRST with a short timeout, cache
+// as offline fallback — so a new upload reaches installed PWAs on the next
+// start instead of being hidden behind the old cache forever.
+// CDN libraries (pinned versions, never change): cache-first.
 // All actual data (songs, setlists, PDFs) lives in IndexedDB, not here.
 
-const CACHE_NAME = "songbase-shell-v26";
+// The number after "-v" is the BUILD NUMBER shown in App-Info — bump it
+// with every upload, that's the single place the version lives.
+const CACHE_NAME = "songbase-shell-v28";
+const NETWORK_TIMEOUT_MS = 3500;
 const SHELL_FILES = [
   "./index.html",
   "./styles.css",
@@ -32,7 +38,9 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
       .then((cache) =>
-        cache.addAll(SHELL_FILES).then(() =>
+        // cache: "reload" bypasses the browser's HTTP cache, otherwise the
+        // new SW could precache the OLD app.js still sitting in HTTP cache.
+        cache.addAll(SHELL_FILES.map((u) => new Request(u, { cache: "reload" }))).then(() =>
           Promise.all(CDN_FILES.map(({ url, integrity }) =>
             cache.add(new Request(url, { integrity, mode: "cors" })).catch(() => {})
           ))
@@ -50,21 +58,43 @@ self.addEventListener("activate", (event) => {
   );
 });
 
-self.addEventListener("fetch", (event) => {
-  // Only handle GET requests for same-origin shell files; everything else (none expected) falls through to network.
-  if (event.request.method !== "GET") return;
+// Lets the page trigger activation of a waiting worker explicitly.
+self.addEventListener("message", (event) => {
+  if (event.data === "SKIP_WAITING") self.skipWaiting();
+  // App-Info asks the running worker which build it is.
+  if (event.data === "GET_VERSION" && event.ports && event.ports[0]) {
+    event.ports[0].postMessage({ cacheName: CACHE_NAME });
+  }
+});
 
+function networkFirst(request) {
+  return caches.open(CACHE_NAME).then((cache) => {
+    const network = fetch(request, { cache: "no-cache" }).then((response) => {
+      if (response && response.ok) cache.put(request, response.clone());
+      return response;
+    });
+    const timeout = new Promise((resolve) => setTimeout(resolve, NETWORK_TIMEOUT_MS));
+    // Whichever comes first: fresh network response, or (after the timeout
+    // / on network error) the cached copy. Stage use must never hang.
+    return Promise.race([network.catch(() => null), timeout]).then((res) =>
+      res || cache.match(request, { ignoreSearch: true })
+        .then((cached) => cached || (request.mode === "navigate" ? cache.match("./index.html") : null))
+        .then((cached) => cached || network)
+    );
+  });
+}
+
+self.addEventListener("fetch", (event) => {
+  if (event.request.method !== "GET") return;
+  const url = new URL(event.request.url);
+
+  if (url.origin === self.location.origin) {
+    event.respondWith(networkFirst(event.request));
+    return;
+  }
+
+  // Cross-origin (CDN libraries): cache-first, they are version-pinned.
   event.respondWith(
-    caches.match(event.request).then((cached) => {
-      if (cached) return cached;
-      return fetch(event.request).then((response) => {
-        // Opportunistically cache anything same-origin we successfully fetch.
-        if (response && response.ok && event.request.url.startsWith(self.location.origin)) {
-          const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
-        }
-        return response;
-      }).catch(() => cached);
-    })
+    caches.match(event.request).then((cached) => cached || fetch(event.request))
   );
 });

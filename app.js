@@ -544,6 +544,7 @@
     layers: '<path d="M12 2l9 5-9 5-9-5 9-5Z"/><path d="M3 12l9 5 9-5"/><path d="M3 17l9 5 9-5"/>',
     home: '<path d="M3 9.5 12 2l9 7.5"/><path d="M5 9.5V21a1 1 0 0 0 1 1h4v-7h4v7h4a1 1 0 0 0 1-1V9.5"/>',
     user: '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
+    type: '<path d="M4 7V5h16v2"/><line x1="12" y1="5" x2="12" y2="19"/><line x1="9" y1="19" x2="15" y2="19"/>',
   };
 
   function icon(name, extraClass) {
@@ -1652,6 +1653,17 @@ window.__views = window.__views || {};
     }
     const actions = document.createElement("div");
     actions.className = "song-actions";
+    // Songs with a self-written text (or no PDF at all) get a direct
+    // "edit text" button; uploaded PDFs are edited by replacing the file.
+    if (song.lyricsDoc || !song.pdfBlob) {
+      const textBtn = document.createElement("button");
+      textBtn.className = "btn btn-ghost btn-icon";
+      textBtn.innerHTML = icon("type");
+      textBtn.setAttribute("aria-label", "Songtext bearbeiten");
+      textBtn.title = "Songtext bearbeiten";
+      textBtn.addEventListener("click", () => window.__setlistApp.editSongLyrics(song));
+      actions.appendChild(textBtn);
+    }
     const editBtn = document.createElement("button");
     editBtn.className = "btn btn-ghost btn-icon";
     editBtn.innerHTML = icon("pencil");
@@ -1690,6 +1702,11 @@ window.__views = window.__views || {};
     const existing = songId ? findSong(songId) : null;
     let pdfBlob = existing ? existing.pdfBlob : null;
     let pdfName = existing ? existing.pdfName : null;
+    let lyricsDoc = existing ? (existing.lyricsDoc || null) : null;
+    const fileDropLabel = () => lyricsDoc
+      ? icon("type") + " Selbst geschriebener Songtext (Tippen, um stattdessen eine PDF hochzuladen)"
+      : pdfName ? icon("file") + " " + esc(pdfName) + " (Tippen zum Ersetzen)" : "PDF auswählen oder hierher ziehen";
+    const lyricsBtnLabel = () => icon("type") + (lyricsDoc ? " Songtext bearbeiten" : " Songtext selbst schreiben");
 
     const backdrop = document.createElement("div");
     backdrop.className = "modal-backdrop";
@@ -1731,9 +1748,13 @@ window.__views = window.__views || {};
         <div class="field full">
           <label>Songtext-PDF</label>
           <label class="file-drop" id="fileDrop">
-            <span id="fileDropText">${pdfName ? icon("file") + " " + esc(pdfName) + " (Tippen zum Ersetzen)" : "PDF auswählen oder hierher ziehen"}</span>
+            <span id="fileDropText">${fileDropLabel()}</span>
             <input type="file" id="f-pdf" accept="application/pdf">
           </label>
+          <div class="lyrics-entry-row">
+            <button type="button" class="btn" id="writeLyricsBtn">${lyricsBtnLabel()}</button>
+            <span class="settings-hint" id="lyricsHint">${pdfBlob || lyricsDoc ? "" : "Ohne PDF wird beim Speichern automatisch ein leeres Songtext-Blatt angelegt, das du jederzeit befüllen kannst."}</span>
+          </div>
         </div>
         <div class="field full">
           <button type="button" class="gema-toggle-btn" id="gemaToggleBtn">${icon("chevronDown", "gema-chevron")} GEMA-Angaben (optional, für Musikfolge-Meldung)</button>
@@ -1785,8 +1806,30 @@ window.__views = window.__views || {};
       pdfBlob = file;
       pdfName = file.name;
       pdfChanged = true;
-      fileDropText.innerHTML = icon("file") + " " + esc(pdfName) + " (Tippen zum Ersetzen)";
+      lyricsDoc = null; // an uploaded PDF replaces a self-written text
+      fileDropText.innerHTML = fileDropLabel();
       fileDrop.classList.add("has-file");
+      writeLyricsBtn.innerHTML = lyricsBtnLabel();
+      lyricsHint.textContent = "";
+    });
+
+    const writeLyricsBtn = modal.querySelector("#writeLyricsBtn");
+    const lyricsHint = modal.querySelector("#lyricsHint");
+    writeLyricsBtn.addEventListener("click", () => {
+      window.__setlistApp.openLyricsEditor({
+        title: modal.querySelector("#f-title").value.trim() || existing?.title || "Neuer Song",
+        lyricsDoc,
+        replacesUploadedPdf: !!pdfBlob && !lyricsDoc,
+        onSave: (doc) => {
+          lyricsDoc = doc;
+          pdfChanged = true;
+          fileDropText.innerHTML = fileDropLabel();
+          fileDrop.classList.add("has-file");
+          writeLyricsBtn.innerHTML = lyricsBtnLabel();
+          lyricsHint.textContent = "Wird beim Speichern des Songs als PDF übernommen.";
+          return true;
+        },
+      });
     });
 
     modal.querySelector("#cancelBtn").addEventListener("click", () => backdrop.remove());
@@ -1810,6 +1853,9 @@ window.__views = window.__views || {};
         return;
       }
       const record = {
+        // Keep fields this form doesn't show (e.g. readiness) — they were
+        // previously lost whenever a song was edited here.
+        ...(existing || {}),
         id: existing ? existing.id : uid(),
         title,
         composer: modal.querySelector("#f-composer").value.trim(),
@@ -1824,9 +1870,24 @@ window.__views = window.__views || {};
         workNumber: modal.querySelector("#f-workNumber").value.trim(),
         pdfBlob: pdfBlob || null,
         pdfName: pdfName || null,
+        lyricsDoc: lyricsDoc || null,
         pdfUpdatedAt: pdfChanged ? Date.now() : (existing?.pdfUpdatedAt || null),
         createdAt: existing ? existing.createdAt : Date.now(),
       };
+      // No PDF at all → start an empty, editable song sheet.
+      if (!record.pdfBlob && !record.lyricsDoc) {
+        record.lyricsDoc = { html: "", fontSize: 13, updatedAt: Date.now() };
+      }
+      // Self-written text: (re)build the PDF so it always matches the
+      // current text AND title/metadata in its header.
+      if (record.lyricsDoc) {
+        const keepTs = record.pdfUpdatedAt;
+        if (!window.__setlistApp.regenerateLyricsPdf(record)) {
+          showBanner("Song gespeichert, aber die PDF konnte nicht erzeugt werden (PDF-Bibliothek lädt beim ersten Mal nur mit Internet).", "error");
+        } else if (!pdfChanged && existing && existing.pdfBlob) {
+          record.pdfUpdatedAt = keepTs; // metadata-only edit: not a "new song text"
+        }
+      }
       idbPut("songs", record).then(loadAll).then(() => {
         render();
         backdrop.remove();
@@ -1838,6 +1899,481 @@ window.__views = window.__views || {};
   }
 
   window.__views.renderLibrary = renderLibrary;
+})();
+
+// ============================================================
+// Songtext-Editor — for songs WITHOUT an uploaded PDF. A simple rich-text
+// editor (contenteditable) with basic formatting; on save the text is
+// rendered into a real PDF via jsPDF, which then becomes the song's
+// pdfBlob — so stage mode, PDF viewer, pen notes etc. work unchanged.
+//
+// Stored on the song as `lyricsDoc: { html, fontSize, updatedAt }`. The
+// HTML is the source of truth; the PDF is regenerated from it whenever the
+// text or the song's title/metadata change. A song with an UPLOADED PDF
+// has no lyricsDoc (uploading a PDF later drops it).
+// ============================================================
+(() => {
+  const { esc, showBanner, icon, showConfirm } = window.__setlistApp;
+
+  const PT = 0.3528;
+  const A4_W = 210, A4_H = 297;
+  const MX = 20, TOP = 18, BOTTOM = A4_H - 16;
+  const AMBER = [230, 168, 74];
+  const AMBER_DARK = [176, 121, 38];
+  const DEFAULT_FONT_SIZE = 13;
+
+  // jsPDF's standard fonts only cover WinAnsi; strip the rest.
+  const WINANSI_EXTRA = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ";
+  function pdfSafe(str, keepSpaces) {
+    const out = Array.from(String(str || "")).map((ch) => {
+      const c = ch.codePointAt(0);
+      if (ch === " ") return " ";
+      if ((c >= 0x20 && c <= 0x7e) || (c >= 0xa0 && c <= 0xff) || WINANSI_EXTRA.includes(ch)) return ch;
+      if (ch === "\t") return "    ";
+      return "";
+    }).join("");
+    return keepSpaces ? out : out.replace(/[ ]+/g, " ");
+  }
+
+  // ---------------------------------------------------------
+  // HTML → blocks of styled runs.
+  // Block types: "p" (normal), "h" (Überschrift), "chord" (Akkordzeile,
+  // monospace, spaces preserved). Each block: { type, align, lines: [[run]] }
+  // where a run is { text, b, i, u }. <br> starts a new line in the block.
+  // ---------------------------------------------------------
+  const BLOCK_TAGS = new Set(["DIV", "P", "H1", "H2", "H3", "H4", "PRE", "LI", "BLOCKQUOTE", "UL", "OL"]);
+
+  function parseEditorHtml(root) {
+    const blocks = [];
+    let cur = null;
+    const startBlock = (type, align) => {
+      cur = { type, align, lines: [[]] };
+      blocks.push(cur);
+    };
+    const ensure = (type, align) => { if (!cur) startBlock(type || "p", align || "left"); };
+
+    function blockInfo(el, inherited) {
+      const tag = el.tagName;
+      let type = inherited.type;
+      if (/^H[1-4]$/.test(tag)) type = "h";
+      else if (tag === "PRE") type = "chord";
+      let align = inherited.align;
+      const ta = (el.style && el.style.textAlign) || el.getAttribute("align") || "";
+      if (/center/i.test(ta)) align = "center";
+      else if (/right/i.test(ta)) align = "right";
+      else if (/left|start|justify/i.test(ta)) align = "left";
+      return { type, align };
+    }
+
+    function walk(node, fmt, ctx) {
+      if (node.nodeType === 3) {
+        let text = node.nodeValue;
+        if (ctx.type !== "chord") text = text.replace(/[\r\n]+/g, " ");
+        if (!text) return;
+        ensure(ctx.type, ctx.align);
+        if (ctx.type === "chord" && text.includes("\n")) {
+          text.split("\n").forEach((part, i) => {
+            if (i > 0) cur.lines.push([]);
+            if (part) cur.lines[cur.lines.length - 1].push({ text: part, ...fmt });
+          });
+        } else {
+          cur.lines[cur.lines.length - 1].push({ text, ...fmt });
+        }
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const tag = node.tagName;
+      if (tag === "BR") { ensure(ctx.type, ctx.align); cur.lines.push([]); return; }
+      const f = { ...fmt };
+      if (tag === "B" || tag === "STRONG") f.b = true;
+      if (tag === "I" || tag === "EM") f.i = true;
+      if (tag === "U") f.u = true;
+      const st = node.style;
+      if (st) {
+        if (st.fontWeight === "bold" || parseInt(st.fontWeight, 10) >= 600) f.b = true;
+        if (st.fontStyle === "italic") f.i = true;
+        if ((st.textDecoration || st.textDecorationLine || "").includes("underline")) f.u = true;
+      }
+      if (BLOCK_TAGS.has(tag)) {
+        const info = blockInfo(node, ctx);
+        cur = null;
+        startBlock(info.type, info.align);
+        node.childNodes.forEach((ch) => walk(ch, f, info));
+        // An empty block (e.g. <div><br></div>) is an empty line — keep it,
+        // but drop the trailing empty line created by a final <br>.
+        if (cur && cur.lines.length > 1 && cur.lines[cur.lines.length - 1].length === 0) cur.lines.pop();
+        cur = null;
+        return;
+      }
+      node.childNodes.forEach((ch) => walk(ch, f, ctx));
+    }
+
+    root.childNodes.forEach((ch) => walk(ch, {}, { type: "p", align: "left" }));
+    // Trailing empty blocks are noise.
+    while (blocks.length && blocks[blocks.length - 1].lines.every((l) => l.every((r) => !r.text.trim()))) blocks.pop();
+    return blocks;
+  }
+
+  function fontFor(run, blockType) {
+    if (blockType === "chord") return ["courier", "bold"];
+    const style = run.b && run.i ? "bolditalic" : run.b ? "bold" : run.i ? "italic" : "normal";
+    return ["helvetica", blockType === "h" ? (run.i ? "bolditalic" : "bold") : style];
+  }
+
+  // Word-wraps one logical line of runs into visual lines that fit maxW.
+  function wrapRuns(doc, runs, size, blockType, maxW) {
+    // Split into tokens (word or whitespace) carrying their run's style.
+    const tokens = [];
+    runs.forEach((r) => {
+      const t = pdfSafe(r.text, blockType === "chord");
+      const parts = blockType === "chord" ? t.split(/(\s+)/) : t.split(/(\s+)/);
+      parts.forEach((p) => { if (p) tokens.push({ ...r, text: p, space: /^\s+$/.test(p) }); });
+    });
+    const measure = (tok) => {
+      const [fam, sty] = fontFor(tok, blockType);
+      doc.setFont(fam, sty);
+      doc.setFontSize(size);
+      return doc.getTextWidth(tok.text);
+    };
+    const lines = [];
+    let line = [], w = 0;
+    tokens.forEach((tok) => {
+      let tw = measure(tok);
+      if (tok.space && line.length === 0 && blockType !== "chord") return; // no leading space after wrap
+      if (w + tw > maxW && line.length > 0 && !tok.space) {
+        // drop trailing whitespace of the finished line
+        while (line.length && line[line.length - 1].space) { w -= line[line.length - 1].w; line.pop(); }
+        lines.push(line);
+        line = []; w = 0;
+      }
+      // A single word longer than the line: hard-split by characters.
+      if (tw > maxW && !tok.space) {
+        let chunk = "";
+        for (const ch of tok.text) {
+          const test = { ...tok, text: chunk + ch };
+          if (measure(test) > maxW && chunk) {
+            const c = { ...tok, text: chunk }; c.w = measure(c);
+            lines.push([c]); chunk = ch;
+          } else chunk += ch;
+        }
+        tok = { ...tok, text: chunk };
+        tw = measure(tok);
+      }
+      tok.w = tw;
+      line.push(tok);
+      w += tw;
+    });
+    lines.push(line);
+    return lines;
+  }
+
+  function songMetaLine(song) {
+    return [
+      song.performer, song.composer,
+      song.key ? "Tonart " + song.key : "",
+      song.bpm ? song.bpm + " BPM" : "",
+      song.duration || "",
+    ].filter(Boolean).map((x) => pdfSafe(x)).join("   ·   ");
+  }
+
+  // Renders title header + text into an A4 PDF. Returns a Blob, or null if
+  // jsPDF isn't available (offline before first successful load).
+  function buildLyricsPdf(song, html, fontSize) {
+    if (!window.jspdf) return null;
+    const { jsPDF } = window.jspdf;
+    const doc = new jsPDF({ unit: "mm", format: "a4" });
+    const W = A4_W - 2 * MX;
+    const base = fontSize || DEFAULT_FONT_SIZE;
+    doc.setProperties({ title: pdfSafe(song.title || "Songtext"), creator: "SongBase" });
+
+    // Header
+    let y = TOP;
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(20);
+    doc.setTextColor(15);
+    const tl = doc.splitTextToSize(pdfSafe(song.title) || "Songtext", W).slice(0, 2);
+    tl.forEach((ln, i) => doc.text(ln, MX, y + 20 * PT * 0.85 + i * 20 * PT * 1.15));
+    y += tl.length * 20 * PT * 1.15;
+    const meta = songMetaLine(song);
+    if (meta) {
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(9.5);
+      doc.setTextColor(100);
+      doc.text(doc.splitTextToSize(meta, W)[0], MX, y + 3.5);
+      y += 6;
+    }
+    doc.setDrawColor(...AMBER);
+    doc.setLineWidth(0.7);
+    doc.line(MX, y + 1.5, A4_W - MX, y + 1.5);
+    y += 9;
+
+    // Body
+    const container = document.createElement("div");
+    container.innerHTML = html || "";
+    const blocks = parseEditorHtml(container);
+    let pageNo = 1;
+    const newPage = () => {
+      doc.addPage();
+      pageNo++;
+      y = TOP;
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(8.5);
+      doc.setTextColor(140);
+      doc.text(pdfSafe(song.title) + "  (Fortsetzung)", MX, y);
+      y += 7;
+    };
+
+    blocks.forEach((block, bi) => {
+      const size = block.type === "h" ? base * 1.25 : block.type === "chord" ? base * 0.95 : base;
+      const lh = size * PT * (block.type === "chord" ? 1.25 : 1.4);
+      if (block.type === "h" && bi > 0) y += size * PT * 0.5;
+      block.lines.forEach((runs) => {
+        const visual = runs.length === 0 ? [[]] : wrapRuns(doc, runs, size, block.type, W);
+        visual.forEach((vline) => {
+          if (y + lh > BOTTOM) newPage();
+          const baseline = y + size * PT * 0.95;
+          const lineW = vline.reduce((a, t) => a + (t.w || 0), 0);
+          let x = MX;
+          if (block.align === "center") x = MX + (W - lineW) / 2;
+          else if (block.align === "right") x = MX + W - lineW;
+          vline.forEach((tok) => {
+            const [fam, sty] = fontFor(tok, block.type);
+            doc.setFont(fam, sty);
+            doc.setFontSize(size);
+            if (block.type === "chord") doc.setTextColor(...AMBER_DARK);
+            else doc.setTextColor(block.type === "h" ? 10 : 25);
+            doc.text(tok.text, x, baseline);
+            // Spaces inside an underlined phrase are underlined too (no gaps);
+            // a space at the very start of a visual line is not.
+            if (tok.u && !(tok.space && x === MX)) {
+              doc.setDrawColor(block.type === "chord" ? AMBER_DARK[0] : 40, block.type === "chord" ? AMBER_DARK[1] : 40, block.type === "chord" ? AMBER_DARK[2] : 40);
+              doc.setLineWidth(size * 0.012);
+              doc.line(x, baseline + size * PT * 0.14, x + tok.w, baseline + size * PT * 0.14);
+            }
+            x += tok.w;
+          });
+          y += lh;
+        });
+      });
+      y += block.type === "h" ? size * PT * 0.35 : block.type === "chord" ? 0 : size * PT * 0.25;
+    });
+
+    // Page numbers when it spans several pages.
+    const total = doc.getNumberOfPages();
+    if (total > 1) {
+      for (let i = 1; i <= total; i++) {
+        doc.setPage(i);
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(8);
+        doc.setTextColor(150);
+        doc.text(`Seite ${i} / ${total}`, A4_W - MX, A4_H - 9, { align: "right" });
+      }
+    }
+    return doc.output("blob");
+  }
+
+  function lyricsPdfName(song) {
+    const slug = String(song.title || "songtext").toLowerCase()
+      .replace(/ä/g, "ae").replace(/ö/g, "oe").replace(/ü/g, "ue").replace(/ß/g, "ss")
+      .replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    return `songtext-${slug || "song"}.pdf`;
+  }
+
+  // (Re)generates the PDF for a song that has a lyricsDoc. Mutates `song`
+  // (pdfBlob/pdfName/pdfUpdatedAt). Returns false if jsPDF is missing.
+  function regenerateLyricsPdf(song) {
+    if (!song.lyricsDoc) return true;
+    const blob = buildLyricsPdf(song, song.lyricsDoc.html, song.lyricsDoc.fontSize);
+    if (!blob) return false;
+    song.pdfBlob = blob;
+    song.pdfName = lyricsPdfName(song);
+    song.pdfUpdatedAt = Date.now();
+    return true;
+  }
+
+  // Keeps only the formatting the editor supports; everything else (pasted
+  // fonts, colors, classes, scripts) is dropped. Used on load AND paste.
+  function sanitizeHtml(html) {
+    const src = document.createElement("div");
+    src.innerHTML = html || "";
+    const out = document.createElement("div");
+    const ALLOWED_INLINE = { B: "b", STRONG: "b", I: "i", EM: "i", U: "u" };
+    function copy(node, target) {
+      node.childNodes.forEach((ch) => {
+        if (ch.nodeType === 3) { target.appendChild(document.createTextNode(ch.nodeValue)); return; }
+        if (ch.nodeType !== 1) return;
+        const tag = ch.tagName;
+        if (tag === "SCRIPT" || tag === "STYLE") return;
+        if (tag === "BR") { target.appendChild(document.createElement("br")); return; }
+        if (ALLOWED_INLINE[tag]) {
+          const el = document.createElement(ALLOWED_INLINE[tag]);
+          copy(ch, el); target.appendChild(el); return;
+        }
+        if (BLOCK_TAGS.has(tag)) {
+          const el = document.createElement(/^H[1-4]$/.test(tag) ? "h2" : tag === "PRE" ? "pre" : "div");
+          const ta = (ch.style && ch.style.textAlign) || ch.getAttribute("align") || "";
+          if (/center/i.test(ta)) el.style.textAlign = "center";
+          else if (/right/i.test(ta)) el.style.textAlign = "right";
+          copy(ch, el); target.appendChild(el); return;
+        }
+        copy(ch, target); // unknown inline wrapper (span, font, …): keep text only
+      });
+    }
+    copy(src, out);
+    return out.innerHTML;
+  }
+
+  // ---------------------------------------------------------
+  // Editor modal. onSave({ html, fontSize }) is called with the result;
+  // the caller decides where it goes (song modal or straight to the DB).
+  // ---------------------------------------------------------
+  function openLyricsEditor({ title, lyricsDoc, replacesUploadedPdf, onSave }) {
+    let fontSize = (lyricsDoc && lyricsDoc.fontSize) || DEFAULT_FONT_SIZE;
+    const backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop lyrics-backdrop";
+    backdrop.innerHTML = `
+      <div class="modal lyrics-modal" role="dialog" aria-label="Songtext bearbeiten">
+        <div class="lyrics-head">
+          <h2>Songtext · ${esc(title || "Neuer Song")}</h2>
+        </div>
+        ${replacesUploadedPdf ? `<p class="settings-hint lyrics-warn">Dieser Song hat eine hochgeladene PDF. Beim Speichern wird sie durch den hier geschriebenen Text ersetzt.</p>` : ""}
+        <div class="lyrics-toolbar" role="toolbar">
+          <button type="button" class="lt-btn" data-cmd="bold" title="Fett"><b>F</b></button>
+          <button type="button" class="lt-btn" data-cmd="italic" title="Kursiv"><i>K</i></button>
+          <button type="button" class="lt-btn" data-cmd="underline" title="Unterstrichen"><u>U</u></button>
+          <span class="lt-sep"></span>
+          <button type="button" class="lt-btn lt-wide" data-block="h2" title="Überschrift, z. B. Strophe / Refrain">Überschrift</button>
+          <button type="button" class="lt-btn lt-wide" data-block="div" title="Normaler Text">Text</button>
+          <button type="button" class="lt-btn lt-wide lt-chord" data-block="pre" title="Akkordzeile: feste Zeichenbreite, Leerzeichen bleiben erhalten">Akkorde</button>
+          <span class="lt-sep"></span>
+          <button type="button" class="lt-btn" data-cmd="justifyLeft" title="Linksbündig">${alignIcon("left")}</button>
+          <button type="button" class="lt-btn" data-cmd="justifyCenter" title="Zentriert">${alignIcon("center")}</button>
+          <span class="lt-sep"></span>
+          <button type="button" class="lt-btn" data-size="-1" title="Schrift kleiner">A−</button>
+          <span class="lt-size" id="ltSize">${fontSize} pt</span>
+          <button type="button" class="lt-btn" data-size="1" title="Schrift größer">A+</button>
+          <span class="lt-sep"></span>
+          <button type="button" class="lt-btn" data-cmd="undo" title="Rückgängig">↶</button>
+          <button type="button" class="lt-btn" data-cmd="redo" title="Wiederholen">↷</button>
+        </div>
+        <div class="lyrics-paper">
+          <div class="lyrics-editor" contenteditable="true" spellcheck="true" data-placeholder="Songtext hier eintippen oder einfügen …"></div>
+        </div>
+        <p class="settings-hint" style="margin:8px 0 0">Tipp: „Überschrift“ für Strophe/Refrain, „Akkorde“ für Akkordzeilen über dem Text (Leerzeichen bleiben exakt erhalten). Beim Speichern wird daraus eine A4-PDF erzeugt.</p>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="lyCancel">Abbrechen</button>
+          <button class="btn btn-primary" id="lySave">Speichern</button>
+        </div>
+      </div>`;
+    document.body.appendChild(backdrop);
+
+    const editor = backdrop.querySelector(".lyrics-editor");
+    const sizeLabel = backdrop.querySelector("#ltSize");
+    editor.innerHTML = sanitizeHtml(lyricsDoc ? lyricsDoc.html : "");
+    const applySize = () => {
+      editor.style.fontSize = (fontSize * 1.25) + "px";
+      sizeLabel.textContent = fontSize + " pt";
+    };
+    applySize();
+    try { document.execCommand("defaultParagraphSeparator", false, "div"); } catch {}
+    try { document.execCommand("styleWithCSS", false, false); } catch {}
+    const initialHtml = editor.innerHTML;
+    const initialSize = fontSize;
+
+    // Toolbar buttons must not steal the selection from the editor.
+    backdrop.querySelectorAll(".lt-btn").forEach((btn) => {
+      btn.addEventListener("mousedown", (e) => e.preventDefault());
+      btn.addEventListener("click", () => {
+        editor.focus();
+        if (btn.dataset.cmd) document.execCommand(btn.dataset.cmd, false, null);
+        if (btn.dataset.block) document.execCommand("formatBlock", false, btn.dataset.block === "div" ? "div" : btn.dataset.block);
+        if (btn.dataset.size) {
+          fontSize = Math.min(22, Math.max(9, fontSize + parseInt(btn.dataset.size, 10)));
+          applySize();
+        }
+        updateToolbarState();
+      });
+    });
+
+    function updateToolbarState() {
+      ["bold", "italic", "underline"].forEach((c) => {
+        const b = backdrop.querySelector(`[data-cmd="${c}"]`);
+        try { b.classList.toggle("active", document.queryCommandState(c)); } catch {}
+      });
+      let blk = "";
+      try { blk = String(document.queryCommandValue("formatBlock") || "").toLowerCase(); } catch {}
+      backdrop.querySelectorAll("[data-block]").forEach((b) => {
+        const want = b.dataset.block;
+        b.classList.toggle("active", want === "div" ? !(blk === "h2" || blk === "pre") : blk === want);
+      });
+    }
+    document.addEventListener("selectionchange", updateToolbarState);
+
+    // Paste as clean text (keeps line breaks) — pasted web/Word formatting
+    // would otherwise bring fonts/colors the PDF can't reproduce.
+    editor.addEventListener("paste", (e) => {
+      e.preventDefault();
+      const text = (e.clipboardData || window.clipboardData).getData("text/plain");
+      document.execCommand("insertText", false, text);
+    });
+    // Tab inserts spaces (handy for aligning chords) instead of leaving the field.
+    editor.addEventListener("keydown", (e) => {
+      if (e.key === "Tab") { e.preventDefault(); document.execCommand("insertText", false, "    "); }
+    });
+
+    const cleanup = () => {
+      document.removeEventListener("selectionchange", updateToolbarState);
+      backdrop.remove();
+    };
+    const tryClose = async () => {
+      if ((editor.innerHTML !== initialHtml || fontSize !== initialSize)
+        && !(await showConfirm("Änderungen am Songtext verwerfen?", { confirmLabel: "Verwerfen" }))) return;
+      cleanup();
+    };
+    backdrop.querySelector("#lyCancel").addEventListener("click", tryClose);
+    backdrop.addEventListener("click", (e) => { if (e.target === backdrop) tryClose(); });
+    backdrop.querySelector("#lySave").addEventListener("click", async () => {
+      const html = sanitizeHtml(editor.innerHTML);
+      const ok = await onSave({ html, fontSize, updatedAt: Date.now() });
+      if (ok !== false) cleanup();
+    });
+
+    setTimeout(() => editor.focus(), 50);
+  }
+
+  function alignIcon(kind) {
+    const lines = kind === "center"
+      ? '<line x1="4" y1="6" x2="20" y2="6"/><line x1="7" y1="12" x2="17" y2="12"/><line x1="5" y1="18" x2="19" y2="18"/>'
+      : '<line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="14" y2="12"/><line x1="4" y1="18" x2="17" y2="18"/>';
+    return `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">${lines}</svg>`;
+  }
+
+  // Convenience for the library row: edit an existing song's text directly
+  // and persist it (song modal not involved).
+  function editSongLyrics(song) {
+    const { idbPut, loadAll, render } = window.__setlistApp;
+    openLyricsEditor({
+      title: song.title,
+      lyricsDoc: song.lyricsDoc,
+      replacesUploadedPdf: !!song.pdfBlob && !song.lyricsDoc,
+      onSave: async (doc) => {
+        const updated = { ...song, lyricsDoc: doc };
+        if (!regenerateLyricsPdf(updated)) {
+          showBanner("PDF-Bibliothek konnte nicht geladen werden (Internetverbindung nötig beim ersten Mal). Text wurde nicht gespeichert.", "error");
+          return false;
+        }
+        await idbPut("songs", updated);
+        await loadAll();
+        render();
+        showBanner(`Songtext „${song.title}“ gespeichert.`, "ok");
+        return true;
+      },
+    });
+  }
+
+  Object.assign(window.__setlistApp, {
+    openLyricsEditor, editSongLyrics, buildLyricsPdf, regenerateLyricsPdf, lyricsPdfName,
+  });
 })();
 
 // ============================================================
@@ -2122,12 +2658,13 @@ window.__views = window.__views || {};
 
     const hint = document.createElement("p");
     hint.style.cssText = "color:var(--text-faint); font-size:12.5px; margin: -8px 0 12px;";
-    hint.textContent = "Song lange gedrückt halten, um ihn zu verschieben. Zwischen zwei Songs: Übergang oder Block-Trenner markieren (z. B. für eine Pause). Mit dem Button oben lässt sich auch eine Ansage einfügen — alles wirkt sich auf die Druckansicht aus.";
+    hint.textContent = "Nummer antippen und neue Position eingeben – die übrigen Songs rücken automatisch nach. Oder den Greifpunkt lange gedrückt halten und ziehen. Zwischen zwei Songs: Übergang oder Block-Trenner markieren (z. B. für eine Pause). Mit dem Button oben lässt sich auch eine Ansage einfügen — alles wirkt sich auf die Druckansicht aus.";
     wrap.appendChild(hint);
 
     const list = document.createElement("div");
     list.className = "song-list";
     let songNumber = 0;
+    const totalSongs = sl.entries.filter((e) => e.type !== "note").length;
     sl.entries.forEach((entry, idx) => {
       const isNote = entry.type === "note";
       const song = isNote ? null : findSong(entry.songId);
@@ -2167,7 +2704,7 @@ window.__views = window.__views || {};
       } else {
         row.innerHTML = `
           <span class="drag-handle" aria-hidden="true">⠿</span>
-          <span class="song-index">${songNumber}.</span>
+          <button type="button" class="song-index song-index-btn" aria-label="Position ${songNumber} – antippen, um eine neue Nummer einzugeben" title="Antippen: neue Position eingeben">${songNumber}.</button>
           <button type="button" class="readiness-btn ${song.readiness || "unrated"}" aria-label="Übungsstatus: ${readinessLabel(song.readiness)}" title="Übungsstatus: ${readinessLabel(song.readiness)}">${readinessIconHtml(song.readiness)}</button>
           <div class="song-main ${song.pdfBlob ? "clickable" : ""}">
             <div class="song-title">${esc(song.title)}${song.pdfBlob ? ` <span class="pdf-dot" aria-hidden="true">${icon("file")}</span>` : ""}</div>
@@ -2183,6 +2720,12 @@ window.__views = window.__views || {};
             window.__setlistApp.openPdfViewer(song.pdfBlob, song.title, song.id);
           });
         }
+        const numBtn = row.querySelector(".song-index-btn");
+        const myNumber = songNumber;
+        numBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          startNumberEdit(numBtn, sl, entry, myNumber, totalSongs);
+        });
         row.querySelector(".readiness-btn").addEventListener("click", (e) => {
           e.stopPropagation();
           const order = [null, "green", "yellow", "red"];
@@ -2231,6 +2774,78 @@ window.__views = window.__views || {};
     });
     wrap.appendChild(list);
     return wrap;
+  }
+
+  // Moves `entry` so it becomes song number `target` (1-based, counting
+  // songs only — Ansagen/Pausen have no number). Every other entry keeps
+  // its relative order, so the songs in between simply shift by one.
+  // Block dividers / attacca markers stay attached to their entry, exactly
+  // like with drag-reordering.
+  function moveEntryToSongNumber(sl, entry, target) {
+    const from = sl.entries.indexOf(entry);
+    if (from < 0) return false;
+    sl.entries.splice(from, 1);
+    let count = 0;
+    let insertAt = -1;
+    for (let i = 0; i < sl.entries.length; i++) {
+      if (sl.entries[i].type === "note") continue;
+      count++;
+      if (count === target) { insertAt = i; break; }
+    }
+    if (insertAt === -1) {
+      // Target is past the last song → directly after the last song (any
+      // trailing Ansagen stay at the very end).
+      let lastSong = -1;
+      sl.entries.forEach((e, i) => { if (e.type !== "note") lastSong = i; });
+      insertAt = lastSong + 1;
+    }
+    sl.entries.splice(insertAt, 0, entry);
+    return true;
+  }
+
+  // Swaps the tapped number for a small numeric input in place.
+  // Enter / leaving the field applies, Escape cancels.
+  function startNumberEdit(btn, sl, entry, currentNumber, totalSongs) {
+    const { idbPut, render, showBanner } = window.__setlistApp;
+    const input = document.createElement("input");
+    input.type = "number";
+    input.inputMode = "numeric";
+    input.min = "1";
+    input.max = String(totalSongs);
+    input.value = String(currentNumber);
+    input.className = "song-index-input";
+    input.setAttribute("aria-label", `Neue Position (1–${totalSongs})`);
+    btn.replaceWith(input);
+    input.focus();
+    input.select();
+
+    let done = false;
+    const finish = (apply) => {
+      if (done) return;
+      done = true;
+      const target = parseInt(input.value, 10);
+      if (!apply || !Number.isFinite(target) || target === currentNumber) {
+        input.replaceWith(btn);
+        return;
+      }
+      const clamped = Math.min(Math.max(target, 1), totalSongs);
+      if (clamped !== target) showBanner(`Position auf ${clamped} angepasst (gültig: 1–${totalSongs}).`, "ok");
+      if (clamped === currentNumber) { input.replaceWith(btn); return; }
+      moveEntryToSongNumber(sl, entry, clamped);
+      idbPut("setlists", sl).then(render).then(() => {
+        // Briefly highlight the moved song at its new spot.
+        const el = document.querySelector(`.song-row[data-entry-id="${entry.entryId}"]`);
+        if (!el) return;
+        el.scrollIntoView({ block: "center", behavior: "smooth" });
+        el.classList.add("just-moved");
+        setTimeout(() => el.classList.remove("just-moved"), 1400);
+      });
+    };
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); finish(true); }
+      if (e.key === "Escape") { e.preventDefault(); finish(false); }
+    });
+    input.addEventListener("blur", () => finish(true));
   }
 
   // The strip between two consecutive songs: toggle a direct-transition
@@ -3389,8 +4004,228 @@ window.__views = window.__views || {};
 // store isn't warranted) plus a data-management danger zone.
 // ============================================================
 (() => {
-  const { esc, showBanner, idbGetAll, idbDelete, loadAll, render, icon, showConfirm } = window.__setlistApp;
+  const { esc, showBanner, idbGetAll, idbDelete, idbPut, loadAll, render, icon, showConfirm, getActiveUser } = window.__setlistApp;
   const SETTINGS_KEY = "songbase-settings";
+  const LAST_BACKUP_KEY = "songbase-last-backup";
+  const BACKUP_STORES = ["songs", "setlists", "annotations", "exports"];
+  const BACKUP_FORMAT = "songbase-backup";
+
+  // ---------------------------------------------------------
+  // Backup / restore. One self-contained JSON file with every record of
+  // the ACTIVE user's database. Blobs (song PDFs, Ablage files) can't go
+  // into JSON directly, so they're stored as base64 and turned back into
+  // real Blobs on import. Nothing leaves the device unless the user saves
+  // or shares the file.
+  // ---------------------------------------------------------
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result).split(",")[1] || "");
+      r.onerror = () => reject(r.error);
+      r.readAsDataURL(blob);
+    });
+  }
+  function base64ToBlob(b64, type) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: type || "application/octet-stream" });
+  }
+  async function encodeValue(v) {
+    if (v instanceof Blob) return { __sbBlob: true, type: v.type || "", data: await blobToBase64(v) };
+    if (Array.isArray(v)) { const out = []; for (const x of v) out.push(await encodeValue(x)); return out; }
+    if (v && typeof v === "object") {
+      const out = {};
+      for (const k of Object.keys(v)) out[k] = await encodeValue(v[k]);
+      return out;
+    }
+    return v;
+  }
+  function decodeValue(v) {
+    if (Array.isArray(v)) return v.map(decodeValue);
+    if (v && typeof v === "object") {
+      if (v.__sbBlob) return base64ToBlob(v.data || "", v.type);
+      const out = {};
+      for (const k of Object.keys(v)) out[k] = decodeValue(v[k]);
+      return out;
+    }
+    return v;
+  }
+  function formatBytes(n) {
+    if (n < 1024 * 1024) return Math.max(1, Math.round(n / 1024)) + " KB";
+    return (n / 1024 / 1024).toFixed(1).replace(".", ",") + " MB";
+  }
+
+  async function buildBackupBlob() {
+    const stores = {};
+    for (const name of BACKUP_STORES) {
+      const all = await idbGetAll(name);
+      stores[name] = await encodeValue(all);
+    }
+    let settings = null;
+    try { settings = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "null"); } catch {}
+    const user = getActiveUser();
+    const payload = {
+      format: BACKUP_FORMAT,
+      formatVersion: 1,
+      createdAt: new Date().toISOString(),
+      userName: user ? user.name : null,
+      counts: Object.fromEntries(BACKUP_STORES.map((n) => [n, stores[n].length])),
+      settings,
+      stores,
+    };
+    return new Blob([JSON.stringify(payload)], { type: "application/json" });
+  }
+
+  async function restoreBackup(payload, mode) {
+    if (mode === "replace") {
+      for (const name of BACKUP_STORES) {
+        const all = await idbGetAll(name);
+        for (const rec of all) await idbDelete(name, rec.id);
+      }
+    }
+    let n = 0;
+    for (const name of BACKUP_STORES) {
+      const recs = (payload.stores && payload.stores[name]) || [];
+      for (const raw of recs) {
+        const rec = decodeValue(raw);
+        if (!rec || rec.id == null) continue;
+        await idbPut(name, rec);
+        n++;
+      }
+    }
+    if (mode === "replace" && payload.settings && typeof payload.settings === "object") {
+      try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(payload.settings)); } catch {}
+    }
+    await loadAll();
+    return n;
+  }
+
+  // Three-way choice (replace / merge / cancel) — showConfirm only does two.
+  function askRestoreMode(payload) {
+    const c = payload.counts || {};
+    const when = payload.createdAt ? new Date(payload.createdAt).toLocaleString("de-DE") : "unbekannt";
+    return new Promise((resolve) => {
+      const backdrop = document.createElement("div");
+      backdrop.className = "modal-backdrop";
+      backdrop.innerHTML = `
+        <div class="modal">
+          <h2>Sicherung einlesen</h2>
+          <p class="settings-hint" style="margin-top:0">
+            Erstellt: <b>${esc(when)}</b>${payload.userName ? ` · Benutzer: <b>${esc(payload.userName)}</b>` : ""}<br>
+            ${c.songs ?? 0} Songs · ${c.setlists ?? 0} Setlisten · ${c.annotations ?? 0} Notizseiten · ${c.exports ?? 0} Ablage-Dateien
+          </p>
+          <p class="settings-hint"><b>Ersetzen:</b> Alle aktuellen Daten dieses Benutzers werden gelöscht und durch die Sicherung ersetzt.<br>
+          <b>Ergänzen:</b> Die Sicherung wird dazugeladen. Einträge, die es schon gibt (gleiche ID), werden mit dem Stand aus der Sicherung überschrieben, alles andere bleibt.</p>
+          <div class="modal-actions" style="flex-wrap:wrap">
+            <button class="btn btn-ghost" data-m="">Abbrechen</button>
+            <button class="btn" data-m="merge">Ergänzen</button>
+            <button class="btn btn-danger-solid" data-m="replace">Ersetzen</button>
+          </div>
+        </div>`;
+      document.body.appendChild(backdrop);
+      const close = (m) => { backdrop.remove(); resolve(m || null); };
+      backdrop.querySelectorAll("[data-m]").forEach((b) => b.addEventListener("click", () => close(b.dataset.m)));
+      backdrop.addEventListener("click", (e) => { if (e.target === backdrop) close(null); });
+    });
+  }
+
+  function backupCard() {
+    const card = document.createElement("div");
+    card.className = "card";
+    card.style.marginBottom = "14px";
+    let last = null;
+    try { last = localStorage.getItem(LAST_BACKUP_KEY); } catch {}
+    const user = getActiveUser();
+    card.innerHTML = `
+      <h3 class="gema-section-title" style="margin-top:0">Datensicherung</h3>
+      <p class="settings-hint">Exportiert alle Songs (inkl. Songtext-PDFs und selbst geschriebener Texte), Setlisten, Stift-Notizen und die Ablage${user ? ` des Benutzers <b>${esc(user.name)}</b>` : ""} in eine einzige Datei. Damit lassen sich die Daten sichern oder auf ein anderes Gerät übertragen.</p>
+      <p class="settings-hint" id="lastBackupLine">${last ? "Letzte Sicherung: " + esc(new Date(last).toLocaleString("de-DE")) : "Noch keine Sicherung erstellt."}</p>
+      <div class="bulk-actions" id="backupActions">
+        <button type="button" class="btn btn-primary" id="createBackupBtn">${icon("download")} Sicherung erstellen</button>
+        <label class="file-drop" id="restoreDrop">
+          <span id="restoreDropText">${icon("archive")} Sicherung einlesen …</span>
+          <input type="file" id="restoreInput" accept=".json,application/json">
+        </label>
+      </div>
+      <div id="backupResult" style="margin-top:10px"></div>
+    `;
+
+    const createBtn = card.querySelector("#createBackupBtn");
+    const result = card.querySelector("#backupResult");
+    let lastUrl = null;
+    createBtn.addEventListener("click", async () => {
+      createBtn.disabled = true;
+      createBtn.innerHTML = `${icon("download")} Wird erstellt …`;
+      result.innerHTML = "";
+      try {
+        const blob = await buildBackupBlob();
+        const d = new Date();
+        const stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}_${String(d.getHours()).padStart(2, "0")}${String(d.getMinutes()).padStart(2, "0")}`;
+        const userSlug = (user && user.name ? user.name : "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+        const filename = `songbase-sicherung${userSlug ? "-" + userSlug : ""}_${stamp}.json`;
+        if (lastUrl) URL.revokeObjectURL(lastUrl);
+        lastUrl = URL.createObjectURL(blob);
+        // Real, visible download link (no synthetic clicks — see CLAUDE.md).
+        result.innerHTML = `
+          <p class="settings-hint" style="margin-top:0">Sicherung fertig (${formatBytes(blob.size)}). Jetzt speichern:</p>
+          <div class="bulk-actions">
+            <a class="btn btn-primary" href="${lastUrl}" download="${esc(filename)}">${icon("download")} ${esc(filename)}</a>
+          </div>`;
+        const file = new File([blob], filename, { type: "application/json" });
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+          const shareBtn = document.createElement("button");
+          shareBtn.type = "button";
+          shareBtn.className = "btn";
+          shareBtn.textContent = "Teilen / in Cloud speichern …";
+          shareBtn.addEventListener("click", () => {
+            navigator.share({ files: [file], title: "SongBase-Sicherung" }).catch(() => {});
+          });
+          result.querySelector(".bulk-actions").appendChild(shareBtn);
+        }
+        result.querySelector("a").addEventListener("click", () => {
+          try { localStorage.setItem(LAST_BACKUP_KEY, new Date().toISOString()); } catch {}
+          card.querySelector("#lastBackupLine").textContent = "Letzte Sicherung: " + new Date().toLocaleString("de-DE");
+        });
+      } catch (err) {
+        showBanner("Sicherung fehlgeschlagen: " + err.message, "error");
+      }
+      createBtn.disabled = false;
+      createBtn.innerHTML = `${icon("download")} Sicherung erstellen`;
+    });
+
+    const input = card.querySelector("#restoreInput");
+    const dropText = card.querySelector("#restoreDropText");
+    input.addEventListener("change", async () => {
+      const file = input.files && input.files[0];
+      input.value = "";
+      if (!file) return;
+      let payload;
+      try {
+        payload = JSON.parse(await file.text());
+      } catch {
+        showBanner("Die Datei ist keine gültige SongBase-Sicherung.", "error");
+        return;
+      }
+      if (!payload || payload.format !== BACKUP_FORMAT || !payload.stores) {
+        showBanner("Die Datei ist keine SongBase-Sicherung.", "error");
+        return;
+      }
+      const mode = await askRestoreMode(payload);
+      if (!mode) return;
+      if (mode === "replace" && !(await showConfirm("Alle aktuellen Daten dieses Benutzers werden durch die Sicherung ersetzt. Fortfahren?", { confirmLabel: "Ersetzen" }))) return;
+      dropText.textContent = "Wird eingelesen …";
+      try {
+        const n = await restoreBackup(payload, mode);
+        showBanner(`Sicherung eingelesen: ${n} Einträge ${mode === "replace" ? "wiederhergestellt" : "ergänzt"}.`, "ok");
+        window.__setlistApp.setView("library");
+      } catch (err) {
+        showBanner("Einlesen fehlgeschlagen: " + err.message, "error");
+        dropText.innerHTML = `${icon("archive")} Sicherung einlesen …`;
+      }
+    });
+    return card;
+  }
 
   function loadSettings() {
     try {
@@ -3427,6 +4262,8 @@ window.__views = window.__views || {};
       saveSettings(settings);
     });
 
+    wrap.appendChild(backupCard());
+
     const dangerCard = document.createElement("div");
     dangerCard.className = "card";
     dangerCard.innerHTML = `
@@ -3461,7 +4298,40 @@ window.__views = window.__views || {};
 // App-Info — version, Impressum, Kontakt.
 // ============================================================
 (() => {
-  const APP_VERSION = "2.0.0";
+  // The build number is NOT kept here: it's the number in CACHE_NAME in
+  // service-worker.js ("songbase-shell-v28" → Build 28). That number has
+  // to be bumped with every upload anyway, so it is the one reliable
+  // marker of which code is actually running on a device.
+  const APP_VERSION = "2.2";
+  const { esc, icon } = window.__setlistApp;
+
+  function buildFromCacheName(name) {
+    const m = String(name || "").match(/-v(\d+)\s*$/);
+    return m ? parseInt(m[1], 10) : null;
+  }
+
+  // Build of the service worker currently controlling this page.
+  function getInstalledBuild() {
+    return new Promise((resolve) => {
+      const ctrl = navigator.serviceWorker && navigator.serviceWorker.controller;
+      if (!ctrl || !window.MessageChannel) { resolve(null); return; }
+      const ch = new MessageChannel();
+      const t = setTimeout(() => resolve(null), 1500);
+      ch.port1.onmessage = (e) => { clearTimeout(t); resolve(buildFromCacheName(e.data && e.data.cacheName)); };
+      ctrl.postMessage("GET_VERSION", [ch.port2]);
+    });
+  }
+
+  // Build of the service-worker.js currently online (bypassing all caches).
+  async function getOnlineBuild() {
+    try {
+      const res = await fetch("service-worker.js?check=" + Date.now(), { cache: "no-store" });
+      if (!res.ok) return null;
+      const txt = await res.text();
+      const m = txt.match(/CACHE_NAME\s*=\s*["']([^"']+)["']/);
+      return m ? buildFromCacheName(m[1]) : null;
+    } catch { return null; }
+  }
 
   function renderAppInfo() {
     const wrap = document.createElement("div");
@@ -3474,7 +4344,9 @@ window.__views = window.__views || {};
     card.className = "card";
     card.innerHTML = `
       <h3 class="gema-section-title" style="margin-top:0">SongBase</h3>
-      <p class="settings-hint">Version ${APP_VERSION} · Installierbare PWA, läuft vollständig offline</p>
+      <p class="settings-hint" id="appVersionLine">Version ${APP_VERSION} · Build … · Installierbare PWA, läuft vollständig offline</p>
+      <p class="settings-hint" id="appUpdateLine">Prüfe, ob eine neuere Version online ist …</p>
+      <div id="appUpdateActions"></div>
 
       <h3 class="gema-section-title">Impressum</h3>
       <p class="settings-hint">
@@ -3487,6 +4359,44 @@ window.__views = window.__views || {};
       <p class="settings-hint">[Bitte hier eine Kontakt-E-Mail-Adresse eintragen]</p>
     `;
     wrap.appendChild(card);
+
+    const versionLine = card.querySelector("#appVersionLine");
+    const updateLine = card.querySelector("#appUpdateLine");
+    const updateActions = card.querySelector("#appUpdateActions");
+
+    Promise.all([getInstalledBuild(), navigator.onLine === false ? Promise.resolve(null) : getOnlineBuild()]).then(([installed, online]) => {
+      versionLine.innerHTML = `Version ${esc(APP_VERSION)} · <b style="color:var(--accent)">Build ${installed != null ? installed : "–"}</b> · Installierbare PWA, läuft vollständig offline`;
+      if (online == null) {
+        updateLine.textContent = navigator.onLine === false
+          ? "Offline – ob es eine neuere Version gibt, wird geprüft, sobald wieder Internet da ist."
+          : "Online-Version konnte nicht abgefragt werden.";
+        return;
+      }
+      if (installed == null) {
+        updateLine.textContent = `Online verfügbar: Build ${online}. Die Offline-Installation ist auf diesem Gerät noch nicht aktiv – App einmal schließen und neu öffnen.`;
+        return;
+      }
+      if (online <= installed) {
+        updateLine.innerHTML = `${icon("check")} Aktuell – online ist ebenfalls Build ${online}.`;
+        return;
+      }
+      updateLine.innerHTML = `Neuere Version online: <b>Build ${online}</b>.`;
+      const btn = document.createElement("button");
+      btn.className = "btn btn-primary";
+      btn.textContent = "Jetzt aktualisieren";
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        btn.textContent = "Wird geladen …";
+        try {
+          const reg = await navigator.serviceWorker.getRegistration();
+          if (reg) await reg.update();
+        } catch {}
+        // The controllerchange handler reloads automatically once the new
+        // worker takes over; this is the fallback if that doesn't happen.
+        setTimeout(() => window.location.reload(), 4000);
+      });
+      updateActions.appendChild(btn);
+    });
     return wrap;
   }
 
@@ -3786,10 +4696,50 @@ window.__views = window.__views || {};
 (() => {
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("service-worker.js").catch(() => {
+      navigator.serviceWorker.register("service-worker.js", { updateViaCache: "none" }).then((reg) => {
+        // Installed PWAs are often just resumed from the background (no new
+        // page load), so the browser never checks for an update by itself.
+        // Check on start, whenever the app comes back to the foreground,
+        // and every 30 minutes while open.
+        const check = () => reg.update().catch(() => {});
+        check();
+        document.addEventListener("visibilitychange", () => {
+          if (document.visibilityState === "visible") check();
+        });
+        setInterval(check, 30 * 60 * 1000);
+        if (reg.waiting) reg.waiting.postMessage("SKIP_WAITING");
+        reg.addEventListener("updatefound", () => {
+          const nw = reg.installing;
+          if (!nw) return;
+          nw.addEventListener("statechange", () => {
+            if (nw.state === "installed" && navigator.serviceWorker.controller) nw.postMessage("SKIP_WAITING");
+          });
+        });
+      }).catch(() => {
         // Non-fatal: app still works, just without offline app-shell caching
         // (e.g. if served over plain http:// instead of https/localhost).
       });
+    });
+
+    // A new service worker took over → reload once so the new app.js/CSS
+    // actually run. Not while stage mode is open (never interrupt a gig);
+    // then the reload waits until the stage overlay is closed.
+    let hadController = !!navigator.serviceWorker.controller;
+    let reloadPending = false;
+    const stageOpen = () => {
+      const ov = document.querySelector(".stage-overlay");
+      return ov && !ov.hidden;
+    };
+    const tryReload = () => {
+      if (!reloadPending) return;
+      if (stageOpen()) { setTimeout(tryReload, 5000); return; }
+      reloadPending = false;
+      window.location.reload();
+    };
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (!hadController) { hadController = true; return; } // first install, nothing to refresh
+      reloadPending = true;
+      tryReload();
     });
   }
 

@@ -205,11 +205,50 @@ jsPDF-Standardschrift nur WinAnsi kann (Emoji/Pfeile → Zeichensalat; der
 attacca-Pfeil wird deshalb als Linie gezeichnet). Die Browser-Druckansicht
 (`@media print`) nutzt ab 15 Songs ebenfalls zwei Spalten.
 
+## Songtext-Editor (selbst geschriebene Texte statt PDF-Upload)
+
+Eigene IIFE direkt nach der Bibliothek. Songs ohne hochgeladene PDF
+bekommen `lyricsDoc: { html, fontSize, updatedAt }`; beim Speichern wird
+daraus per jsPDF eine A4-PDF erzeugt und als ganz normales `pdfBlob`
+abgelegt (Bühnenmodus/Viewer/Notizen unverändert). Neuer Song ohne PDF →
+automatisch leeres Blatt. Formatierung: Fett/Kursiv/Unterstrichen,
+Überschrift (`h2`), Akkordzeile (`pre`, Courier, Amber, Leerzeichen
+bleiben), links/zentriert, Grundschriftgröße. HTML wird über
+`sanitizeHtml()` auf diese Tags reduziert; Einfügen nur als reiner Text.
+Hochladen einer PDF setzt `lyricsDoc` auf null. Achtung: Wird ein Text
+stark umformatiert, können vorhandene Stift-Notizen verrutschen.
+
+## Datensicherung (Einstellungen)
+
+Ein JSON-File (`format: "songbase-backup"`, `formatVersion: 1`) mit allen
+Stores des **aktiven Benutzers**; Blobs als `{__sbBlob, type, data(base64)}`.
+Einlesen: "Ersetzen" (Stores leeren, dann einspielen) oder "Ergänzen"
+(put per ID). Download über sichtbaren `<a download>`, zusätzlich
+`navigator.share` mit Datei, wo verfügbar.
+
+## Setlist-Editor: Position per Nummer
+
+Songnummer ist ein Button → Zahlenfeld. `moveEntryToSongNumber()` zählt nur
+Songs (Ansagen haben keine Nummer), verschiebt den Eintrag, Rest rückt nach.
+Block-Trenner/attacca hängen weiter am Eintrag (wie beim Ziehen).
+
 ## Nach jeder Code-Änderung
 
 **Service-Worker-Cache-Version hochzählen** (`CACHE_NAME` in
 `service-worker.js`, z. B. `songbase-shell-v14` → `v15`) — sonst laden
 Nutzer mit bereits installierter PWA die alte, gecachte Version weiter.
+Die Zahl hinter `-v` ist zugleich die **Build-Nummer in der App-Info**
+(per `postMessage("GET_VERSION")` vom laufenden Service Worker abgefragt;
+zusätzlich wird `service-worker.js` online gelesen und verglichen →
+"Aktuell" bzw. "Jetzt aktualisieren"). `APP_VERSION` in app.js ist nur
+noch die grobe Versionslinie (z. B. "2.2").
+
+Update-Mechanik (seit v27): Service Worker ist für eigene Dateien
+**network-first** (3,5 s Timeout, danach Cache → offline-tauglich), CDN-
+Bibliotheken cache-first. Die App prüft beim Start, beim Zurückholen in den
+Vordergrund und alle 30 min auf ein neues `service-worker.js`
+(`updateViaCache: "none"`), aktiviert es sofort und lädt die Seite einmal
+neu — außer der Bühnenmodus ist offen, dann wird gewartet.
 
 ## Deployment
 
