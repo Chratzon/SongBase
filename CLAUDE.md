@@ -209,8 +209,14 @@ attacca-Pfeil wird deshalb als Linie gezeichnet). Die Browser-Druckansicht
 
 Eigene IIFE direkt nach der Bibliothek. Songs ohne hochgeladene PDF
 bekommen `lyricsDoc: { html, fontSize, updatedAt }`; beim Speichern wird
-daraus per jsPDF eine A4-PDF erzeugt und als ganz normales `pdfBlob`
-abgelegt (Bühnenmodus/Viewer/Notizen unverändert). Neuer Song ohne PDF →
+daraus per jsPDF eine PDF mit **einer durchgehenden Seite** (A4-Breite,
+Höhe = Textlänge, keine Seitenumbrüche) erzeugt und als ganz normales
+`pdfBlob` abgelegt (`pdfLayout: "continuous"`; Bühnenmodus/Viewer/Notizen
+unverändert). DIN-A4-Seiten entstehen **nur beim Export** (Viewer →
+Exportieren): `buildLyricsPdf(..., { paged: true, withLayout: true })`,
+Stift-Notizen werden per `strokesToPaged()` auf die passende Seite
+umgerechnet. Alte mehrseitige Songtext-PDFs werden beim Laden einmalig per
+`migrateLyricsLayout()` umgestellt (Notizen von Seite 2…n wandern mit). Neuer Song ohne PDF →
 automatisch leeres Blatt. Formatierung: Fett/Kursiv/Unterstrichen,
 Überschrift (`h2`), Akkordzeile (`pre`, Courier, Amber, Leerzeichen
 bleiben), links/zentriert, Grundschriftgröße. HTML wird über
