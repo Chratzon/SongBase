@@ -7,7 +7,7 @@
 
 // The number after "-v" is the BUILD NUMBER shown in App-Info — bump it
 // with every upload, that's the single place the version lives.
-const CACHE_NAME = "songbase-shell-v28";
+const CACHE_NAME = "songbase-shell-v29";
 const NETWORK_TIMEOUT_MS = 3500;
 const SHELL_FILES = [
   "./index.html",

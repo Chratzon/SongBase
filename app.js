@@ -258,6 +258,11 @@
   async function loadAll() {
     const [songs, setlists, exports_] = await Promise.all([idbGetAll("songs"), idbGetAll("setlists"), idbGetAll("exports")]);
     state.songs = songs.sort((a, b) => a.title.localeCompare(b.title, "de"));
+    // Old multi-page lyric PDFs → one continuous page (no-op once done).
+    if (window.__setlistApp && window.__setlistApp.migrateLyricsLayout
+      && state.songs.some((s) => s.lyricsDoc && s.pdfLayout !== "continuous")) {
+      await window.__setlistApp.migrateLyricsLayout(state.songs);
+    }
     state.setlists = setlists.map(migrateSetlist).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
     state.exports = exports_.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
   }
@@ -320,7 +325,12 @@
         if (isStale()) return;
         const page = await pdf.getPage(pageNum);
         const unscaled = page.getViewport({ scale: 1 });
-        const dpr = window.devicePixelRatio || 1;
+        // Continuous lyric pages can be very tall: keep the canvas below
+        // ~16 MP (mobile browsers silently fail on larger canvases).
+        const MAX_PIXELS = 16e6;
+        let dpr = window.devicePixelRatio || 1;
+        const cssH = containerWidth * unscaled.height / unscaled.width;
+        if (containerWidth * cssH * dpr * dpr > MAX_PIXELS) dpr = Math.max(1, Math.sqrt(MAX_PIXELS / (containerWidth * cssH)));
         const scale = (containerWidth / unscaled.width) * dpr;
         const viewport = page.getViewport({ scale });
         const canvas = document.createElement("canvas");
@@ -761,7 +771,10 @@
         },
         eraseAt(p) {
           const before = strokes.length;
-          strokes = strokes.filter((s) => !s.points.some((pt) => Math.hypot(pt.x - p.x, pt.y - p.y) < ERASE_RADIUS));
+          // Distance in page-width units, so the eraser stays round on tall
+          // (continuous) pages too.
+          const aspect = annCanvas.height / (annCanvas.width || 1);
+          strokes = strokes.filter((s) => !s.points.some((pt) => Math.hypot(pt.x - p.x, (pt.y - p.y) * aspect) < ERASE_RADIUS * 1.2));
           if (strokes.length !== before) { redraw(); persist(); }
         },
       });
@@ -782,7 +795,21 @@
       exportBtn.textContent = "… wird erstellt";
       exportBtn.disabled = true;
       try {
-        const arrayBuffer = await pdfBlob.arrayBuffer();
+        // Self-written texts are shown as one continuous page in the app;
+        // only the export is split into DIN-A4 pages. Pen notes are moved
+        // onto the page where their text ended up.
+        let sourceBlob = pdfBlob;
+        let pagedStrokes = null;
+        const song = songId ? window.__setlistApp.findSong(songId) : null;
+        if (song && song.lyricsDoc && song.pdfLayout === "continuous") {
+          const built = window.__setlistApp.buildLyricsPdf(song, song.lyricsDoc.html, song.lyricsDoc.fontSize, { paged: true, withLayout: true });
+          if (built) {
+            const rec = await idbGet("annotations", `${songId}:1`).catch(() => null);
+            sourceBlob = built.blob;
+            pagedStrokes = window.__setlistApp.strokesToPaged((rec && rec.strokes) || [], built.layout);
+          }
+        }
+        const arrayBuffer = await sourceBlob.arrayBuffer();
         const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
         const { jsPDF } = window.jspdf;
         let doc = null;
@@ -796,8 +823,12 @@
           await page.render({ canvasContext: ctx, viewport }).promise;
 
           if (songId) {
-            const rec = await idbGet("annotations", `${songId}:${pageNum}`).catch(() => null);
-            const strokes = (rec && rec.strokes) || [];
+            let strokes;
+            if (pagedStrokes) strokes = pagedStrokes[pageNum - 1] || [];
+            else {
+              const rec = await idbGet("annotations", `${songId}:${pageNum}`).catch(() => null);
+              strokes = (rec && rec.strokes) || [];
+            }
             if (strokes.length) {
               // Draw strokes directly on top of the page canvas (one-shot
               // flatten — no separate overlay needed for an export).
@@ -2076,15 +2107,20 @@ window.__views = window.__views || {};
     ].filter(Boolean).map((x) => pdfSafe(x)).join("   ·   ");
   }
 
-  // Renders title header + text into an A4 PDF. Returns a Blob, or null if
-  // jsPDF isn't available (offline before first successful load).
-  function buildLyricsPdf(song, html, fontSize) {
-    if (!window.jspdf) return null;
-    const { jsPDF } = window.jspdf;
-    const doc = new jsPDF({ unit: "mm", format: "a4" });
+  // Lays out title header + text onto `doc`.
+  //   paged = false → one continuous page (no page breaks) — this is what the
+  //                   app itself stores and shows (Bühnenmodus, Viewer, Notizen).
+  //   paged = true  → DIN-A4 pages with "(Fortsetzung)" headers and page
+  //                   numbers — only used for exports.
+  // With draw = false nothing is drawn (measure pass). Returns
+  // { height, pages } where height is the continuous content height in mm and
+  // pages[i] = { contStart, offset } maps page i+1 of the paged layout onto
+  // the continuous one: contY = pagedY + offset for every y on that page.
+  function layoutLyrics(doc, song, html, fontSize, paged, draw) {
     const W = A4_W - 2 * MX;
     const base = fontSize || DEFAULT_FONT_SIZE;
-    doc.setProperties({ title: pdfSafe(song.title || "Songtext"), creator: "SongBase" });
+    const text = (str, x, yy, opt) => { if (draw) doc.text(str, x, yy, opt); };
+    const line = (x1, y1, x2, y2) => { if (draw) doc.line(x1, y1, x2, y2); };
 
     // Header
     let y = TOP;
@@ -2092,35 +2128,38 @@ window.__views = window.__views || {};
     doc.setFontSize(20);
     doc.setTextColor(15);
     const tl = doc.splitTextToSize(pdfSafe(song.title) || "Songtext", W).slice(0, 2);
-    tl.forEach((ln, i) => doc.text(ln, MX, y + 20 * PT * 0.85 + i * 20 * PT * 1.15));
+    tl.forEach((ln, i) => text(ln, MX, y + 20 * PT * 0.85 + i * 20 * PT * 1.15));
     y += tl.length * 20 * PT * 1.15;
     const meta = songMetaLine(song);
     if (meta) {
       doc.setFont("helvetica", "normal");
       doc.setFontSize(9.5);
       doc.setTextColor(100);
-      doc.text(doc.splitTextToSize(meta, W)[0], MX, y + 3.5);
+      text(doc.splitTextToSize(meta, W)[0], MX, y + 3.5);
       y += 6;
     }
     doc.setDrawColor(...AMBER);
     doc.setLineWidth(0.7);
-    doc.line(MX, y + 1.5, A4_W - MX, y + 1.5);
+    line(MX, y + 1.5, A4_W - MX, y + 1.5);
     y += 9;
 
     // Body
     const container = document.createElement("div");
     container.innerHTML = html || "";
     const blocks = parseEditorHtml(container);
-    let pageNo = 1;
+    let offset = 0; // continuous y − paged y on the current page
+    const pages = [{ contStart: 0, offset: 0 }];
     const newPage = () => {
-      doc.addPage();
-      pageNo++;
+      const contY = y + offset;
+      if (draw) doc.addPage();
       y = TOP;
       doc.setFont("helvetica", "normal");
       doc.setFontSize(8.5);
       doc.setTextColor(140);
-      doc.text(pdfSafe(song.title) + "  (Fortsetzung)", MX, y);
+      text(pdfSafe(song.title) + "  (Fortsetzung)", MX, y);
       y += 7;
+      offset = contY - y;
+      pages.push({ contStart: contY, offset });
     };
 
     blocks.forEach((block, bi) => {
@@ -2130,25 +2169,27 @@ window.__views = window.__views || {};
       block.lines.forEach((runs) => {
         const visual = runs.length === 0 ? [[]] : wrapRuns(doc, runs, size, block.type, W);
         visual.forEach((vline) => {
-          if (y + lh > BOTTOM) newPage();
+          if (paged && y + lh > BOTTOM) newPage();
           const baseline = y + size * PT * 0.95;
           const lineW = vline.reduce((a, t) => a + (t.w || 0), 0);
           let x = MX;
           if (block.align === "center") x = MX + (W - lineW) / 2;
           else if (block.align === "right") x = MX + W - lineW;
           vline.forEach((tok) => {
-            const [fam, sty] = fontFor(tok, block.type);
-            doc.setFont(fam, sty);
-            doc.setFontSize(size);
-            if (block.type === "chord") doc.setTextColor(...AMBER_DARK);
-            else doc.setTextColor(block.type === "h" ? 10 : 25);
-            doc.text(tok.text, x, baseline);
-            // Spaces inside an underlined phrase are underlined too (no gaps);
-            // a space at the very start of a visual line is not.
-            if (tok.u && !(tok.space && x === MX)) {
-              doc.setDrawColor(block.type === "chord" ? AMBER_DARK[0] : 40, block.type === "chord" ? AMBER_DARK[1] : 40, block.type === "chord" ? AMBER_DARK[2] : 40);
-              doc.setLineWidth(size * 0.012);
-              doc.line(x, baseline + size * PT * 0.14, x + tok.w, baseline + size * PT * 0.14);
+            if (draw) {
+              const [fam, sty] = fontFor(tok, block.type);
+              doc.setFont(fam, sty);
+              doc.setFontSize(size);
+              if (block.type === "chord") doc.setTextColor(...AMBER_DARK);
+              else doc.setTextColor(block.type === "h" ? 10 : 25);
+              doc.text(tok.text, x, baseline);
+              // Spaces inside an underlined phrase are underlined too (no gaps);
+              // a space at the very start of a visual line is not.
+              if (tok.u && !(tok.space && x === MX)) {
+                doc.setDrawColor(block.type === "chord" ? AMBER_DARK[0] : 40, block.type === "chord" ? AMBER_DARK[1] : 40, block.type === "chord" ? AMBER_DARK[2] : 40);
+                doc.setLineWidth(size * 0.012);
+                doc.line(x, baseline + size * PT * 0.14, x + tok.w, baseline + size * PT * 0.14);
+              }
             }
             x += tok.w;
           });
@@ -2157,10 +2198,37 @@ window.__views = window.__views || {};
       });
       y += block.type === "h" ? size * PT * 0.35 : block.type === "chord" ? 0 : size * PT * 0.25;
     });
+    return { height: y + offset, pages };
+  }
 
-    // Page numbers when it spans several pages.
+  // Continuous page height for a laid-out text: content + bottom margin,
+  // at least a landscape-ish strip so a near-empty sheet still looks sane.
+  const contPageHeight = (contentH) => Math.max(120, Math.ceil(contentH + 16));
+
+  // Renders the song text into a PDF. Returns a Blob, or null if jsPDF isn't
+  // available (offline before first successful load).
+  //   opts.paged: true → DIN-A4 pages (export); default → one continuous page.
+  //   opts.withLayout: true → returns { blob, layout } instead of the Blob.
+  function buildLyricsPdf(song, html, fontSize, opts = {}) {
+    if (!window.jspdf) return null;
+    const { jsPDF } = window.jspdf;
+    const paged = !!opts.paged;
+    let doc;
+    if (paged) {
+      doc = new jsPDF({ unit: "mm", format: "a4" });
+    } else {
+      // Measure first, then create a single page exactly as tall as needed.
+      const probe = new jsPDF({ unit: "mm", format: "a4" });
+      const { height } = layoutLyrics(probe, song, html, fontSize, false, false);
+      doc = new jsPDF({ unit: "mm", format: [A4_W, contPageHeight(height)], orientation: "portrait" });
+    }
+    doc.setProperties({ title: pdfSafe(song.title || "Songtext"), creator: "SongBase" });
+    const layout = layoutLyrics(doc, song, html, fontSize, paged, true);
+    layout.contPageHeight = contPageHeight(layout.height);
+
+    // Page numbers when the export spans several pages.
     const total = doc.getNumberOfPages();
-    if (total > 1) {
+    if (paged && total > 1) {
       for (let i = 1; i <= total; i++) {
         doc.setPage(i);
         doc.setFont("helvetica", "normal");
@@ -2169,7 +2237,39 @@ window.__views = window.__views || {};
         doc.text(`Seite ${i} / ${total}`, A4_W - MX, A4_H - 9, { align: "right" });
       }
     }
-    return doc.output("blob");
+    const blob = doc.output("blob");
+    return opts.withLayout ? { blob, layout } : blob;
+  }
+
+  // Moves pen strokes between the two layouts. Strokes are stored normalized
+  // (0–1) per page; page width is A4 in both layouts, so only y changes.
+  //   continuous → paged: returns an array (index = page − 1) of stroke lists.
+  //   Each stroke goes to the page its first point lies on.
+  function strokesToPaged(strokes, layout) {
+    const H = layout.contPageHeight;
+    const out = layout.pages.map(() => []);
+    (strokes || []).forEach((s) => {
+      if (!s.points || !s.points.length) return;
+      const y0 = s.points[0].y * H;
+      let pi = 0;
+      for (let i = 0; i < layout.pages.length; i++) if (layout.pages[i].contStart <= y0) pi = i;
+      const off = layout.pages[pi].offset;
+      out[pi].push({ ...s, points: s.points.map((p) => ({ x: p.x, y: (p.y * H - off) / A4_H })) });
+    });
+    return out;
+  }
+  //   paged (old A4 PDFs) → continuous: pagedStrokes[i] are the strokes of
+  //   page i+1; `layout` is the PAGED layout (its height is the continuous one).
+  function strokesToContinuous(pagedStrokes, layout) {
+    const H = layout.contPageHeight;
+    const out = [];
+    pagedStrokes.forEach((list, i) => {
+      const pg = layout.pages[Math.min(i, layout.pages.length - 1)];
+      (list || []).forEach((s) => {
+        out.push({ ...s, points: (s.points || []).map((p) => ({ x: p.x, y: (p.y * A4_H + pg.offset) / H })) });
+      });
+    });
+    return out;
   }
 
   function lyricsPdfName(song) {
@@ -2188,7 +2288,44 @@ window.__views = window.__views || {};
     song.pdfBlob = blob;
     song.pdfName = lyricsPdfName(song);
     song.pdfUpdatedAt = Date.now();
+    song.pdfLayout = "continuous";
     return true;
+  }
+
+  // One-time upgrade: self-written texts used to be stored as multi-page A4
+  // PDFs. Regenerate them as one continuous page and move existing pen notes
+  // from pages 2…n onto the continuous page at the matching text position.
+  // Mutates the passed song objects; skipped (retried next start) while
+  // jsPDF isn't loaded.
+  async function migrateLyricsLayout(songs) {
+    if (!window.jspdf) return;
+    const { idbGet, idbPut, idbDelete } = window.__setlistApp;
+    for (const song of songs || []) {
+      if (!song.lyricsDoc || song.pdfLayout === "continuous") continue;
+      try {
+        const old = buildLyricsPdf(song, song.lyricsDoc.html, song.lyricsDoc.fontSize, { paged: true, withLayout: true });
+        const cont = buildLyricsPdf(song, song.lyricsDoc.html, song.lyricsDoc.fontSize, { withLayout: true });
+        if (!old || !cont) return;
+        const pagedStrokes = [];
+        const oldIds = [];
+        for (let p = 1; p <= old.layout.pages.length; p++) {
+          const rec = await idbGet("annotations", `${song.id}:${p}`).catch(() => null);
+          pagedStrokes.push((rec && rec.strokes) || []);
+          if (rec) oldIds.push(rec.id);
+        }
+        const strokes = strokesToContinuous(pagedStrokes, old.layout);
+        song.pdfBlob = cont.blob;
+        song.pdfName = lyricsPdfName(song);
+        song.pdfLayout = "continuous";
+        await idbPut("songs", song);
+        if (oldIds.length) {
+          for (const id of oldIds) if (id !== `${song.id}:1`) await idbDelete("annotations", id).catch(() => {});
+          await idbPut("annotations", { id: `${song.id}:1`, songId: song.id, page: 1, strokes });
+        }
+      } catch (err) {
+        console.warn("Songtext-Umstellung fehlgeschlagen:", song.title, err);
+      }
+    }
   }
 
   // Keeps only the formatting the editor supports; everything else (pasted
@@ -2259,7 +2396,7 @@ window.__views = window.__views || {};
         <div class="lyrics-paper">
           <div class="lyrics-editor" contenteditable="true" spellcheck="true" data-placeholder="Songtext hier eintippen oder einfügen …"></div>
         </div>
-        <p class="settings-hint" style="margin:8px 0 0">Tipp: „Überschrift“ für Strophe/Refrain, „Akkorde“ für Akkordzeilen über dem Text (Leerzeichen bleiben exakt erhalten). Beim Speichern wird daraus eine A4-PDF erzeugt.</p>
+        <p class="settings-hint" style="margin:8px 0 0">Tipp: „Überschrift“ für Strophe/Refrain, „Akkorde“ für Akkordzeilen über dem Text (Leerzeichen bleiben exakt erhalten). In der App wird der Text durchgehend ohne Seitenumbrüche angezeigt; DIN-A4-Seiten entstehen erst beim Exportieren.</p>
         <div class="modal-actions">
           <button class="btn btn-ghost" id="lyCancel">Abbrechen</button>
           <button class="btn btn-primary" id="lySave">Speichern</button>
@@ -2373,6 +2510,7 @@ window.__views = window.__views || {};
 
   Object.assign(window.__setlistApp, {
     openLyricsEditor, editSongLyrics, buildLyricsPdf, regenerateLyricsPdf, lyricsPdfName,
+    strokesToPaged, migrateLyricsLayout,
   });
 })();
 
